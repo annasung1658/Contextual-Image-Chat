@@ -108,7 +108,7 @@ router.post(
             gemini_analyzed: false,
           },
           options: {
-            skip_gemini: exif.takenAt !== null,
+            skip_gemini: false,
           },
         })
         .returning();
