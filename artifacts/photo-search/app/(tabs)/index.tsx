@@ -1,7 +1,7 @@
 import { Image } from "expo-image";
 import { Feather } from "@expo/vector-icons";
 import * as ImagePicker from "expo-image-picker";
-import React, { useCallback, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -175,10 +175,11 @@ export default function GalleryScreen() {
   const [isSearching, setIsSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [isUploading, setIsUploading] = useState(false);
+  /* last-known-good photo list — never cleared by a failed refetch */
+  const [localPhotos, setLocalPhotos] = useState<Photo[]>([]);
 
   const isSearchMode = searchResponse !== null || isSearching;
 
-  /* all photos — declared early so refetch is available in handleUpload */
   const { data, isLoading, isError, refetch, isRefetching } = useQuery({
     queryKey: ["photos"],
     queryFn: () => apiFetch<{ photos: Photo[] }>("/photos?limit=200"),
@@ -187,7 +188,14 @@ export default function GalleryScreen() {
     placeholderData: keepPreviousData,
   });
 
-  const allPhotos = data?.photos ?? [];
+  /* sync to local state only on successful response */
+  useEffect(() => {
+    if (data?.photos) {
+      setLocalPhotos(data.photos);
+    }
+  }, [data]);
+
+  const allPhotos = localPhotos;
   const searchResults: SearchResult[] = searchResponse?.results ?? [];
   const displayPhotos: Photo[] = isSearchMode ? searchResults : allPhotos;
 
