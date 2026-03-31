@@ -1,22 +1,29 @@
 import { Image } from "expo-image";
-import React, { useCallback, useState } from "react";
+import { Feather } from "@expo/vector-icons";
+import React, { useCallback, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Dimensions,
   FlatList,
+  Keyboard,
+  KeyboardAvoidingView,
+  Platform,
   RefreshControl,
+  SafeAreaView,
+  ScrollView,
+  StatusBar,
   StyleSheet,
   Text,
+  TextInput,
   TouchableOpacity,
   View,
   Modal,
-  SafeAreaView,
-  ScrollView,
 } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useQuery } from "@tanstack/react-query";
 import { apiFetch } from "@/constants/api";
-import { useColors } from "@/hooks/useColors";
 
+/* ─── types ─────────────────────────────────────────── */
 interface Photo {
   id: string;
   storageUrl: string;
@@ -34,20 +41,40 @@ interface Photo {
   createdAt: string;
 }
 
+interface SearchResult extends Photo {
+  similarity: number;
+}
+
+interface SearchIntent {
+  startDate: string | null;
+  endDate: string | null;
+  keywords: string[];
+  category: string | null;
+}
+
+interface SearchResponse {
+  query: string;
+  intent: SearchIntent;
+  results: SearchResult[];
+}
+
+/* ─── constants ──────────────────────────────────────── */
 const COLUMNS = 3;
 const GAP = 8;
-const H_PADDING = 16;
-const screenWidth = Dimensions.get("window").width;
-const itemSize = (screenWidth - H_PADDING * 2 - GAP * (COLUMNS - 1)) / COLUMNS;
+const H_PAD = 16;
+const { width: W } = Dimensions.get("window");
+const TILE = (W - H_PAD * 2 - GAP * (COLUMNS - 1)) / COLUMNS;
+const SEARCH_BAR_H = 72;
 
-function formatDate(iso: string | null): string {
+/* ─── helpers ────────────────────────────────────────── */
+function formatDate(iso: string | null) {
   if (!iso) return "";
   const d = new Date(iso);
   return `${d.getFullYear()}.${String(d.getMonth() + 1).padStart(2, "0")}.${String(d.getDate()).padStart(2, "0")}`;
 }
 
+/* ─── PhotoDetail modal ──────────────────────────────── */
 function PhotoDetail({ photo, onClose }: { photo: Photo; onClose: () => void }) {
-  const colors = useColors();
   const tags = photo.geminiAnalysis?.tags ?? photo.searchKeywords ?? [];
   const description = photo.geminiAnalysis?.description;
   const textInImage = photo.geminiAnalysis?.text_in_image;
@@ -72,7 +99,6 @@ function PhotoDetail({ photo, onClose }: { photo: Photo; onClose: () => void }) 
             contentFit="contain"
             transition={200}
           />
-
           <View style={styles.modalBody}>
             {description ? (
               <View style={styles.metaCard}>
@@ -80,7 +106,6 @@ function PhotoDetail({ photo, onClose }: { photo: Photo; onClose: () => void }) 
                 <Text style={styles.metaValue}>{description}</Text>
               </View>
             ) : null}
-
             {tags.length > 0 ? (
               <View style={styles.metaCard}>
                 <Text style={styles.metaLabel}>태그</Text>
@@ -93,14 +118,12 @@ function PhotoDetail({ photo, onClose }: { photo: Photo; onClose: () => void }) 
                 </View>
               </View>
             ) : null}
-
             {textInImage ? (
               <View style={styles.metaCard}>
                 <Text style={styles.metaLabel}>이미지 속 텍스트</Text>
                 <Text style={styles.metaValue}>{textInImage}</Text>
               </View>
             ) : null}
-
             {photo.locationName ? (
               <View style={styles.metaCard}>
                 <Text style={styles.metaLabel}>위치</Text>
@@ -114,6 +137,7 @@ function PhotoDetail({ photo, onClose }: { photo: Photo; onClose: () => void }) 
   );
 }
 
+/* ─── PhotoTile ──────────────────────────────────────── */
 function PhotoTile({ photo, onPress }: { photo: Photo; onPress: () => void }) {
   const topKeyword =
     photo.geminiAnalysis?.tags?.[0] ?? photo.searchKeywords?.[0] ?? null;
@@ -137,111 +161,248 @@ function PhotoTile({ photo, onPress }: { photo: Photo; onPress: () => void }) {
   );
 }
 
+/* ─── Main Screen ────────────────────────────────────── */
 export default function GalleryScreen() {
-  const colors = useColors();
-  const [selectedPhoto, setSelectedPhoto] = useState<Photo | null>(null);
+  const insets = useSafeAreaInsets();
+  const inputRef = useRef<TextInput>(null);
 
+  const [selectedPhoto, setSelectedPhoto] = useState<Photo | null>(null);
+  const [query, setQuery] = useState("");
+  const [searchResponse, setSearchResponse] = useState<SearchResponse | null>(null);
+  const [isSearching, setIsSearching] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+
+  const isSearchMode = searchResponse !== null || isSearching;
+
+  /* all photos */
   const { data, isLoading, isError, refetch, isRefetching } = useQuery({
     queryKey: ["photos"],
-    queryFn: () =>
-      apiFetch<{ photos: Photo[] }>("/photos?limit=200"),
+    queryFn: () => apiFetch<{ photos: Photo[] }>("/photos?limit=200"),
   });
 
-  const photos = data?.photos ?? [];
+  const allPhotos = data?.photos ?? [];
+  const searchResults: SearchResult[] = searchResponse?.results ?? [];
+  const displayPhotos: Photo[] = isSearchMode ? searchResults : allPhotos;
 
+  /* search */
+  const handleSearch = useCallback(async () => {
+    if (!query.trim()) return;
+    Keyboard.dismiss();
+    setIsSearching(true);
+    setSearchError(null);
+    setSearchResponse(null);
+    try {
+      const data = await apiFetch<SearchResponse>("/search", {
+        method: "POST",
+        body: JSON.stringify({
+          query: query.trim(),
+          userId: "ec92dd11-97fc-4993-8595-0bc1deb64472",
+        }),
+      });
+      setSearchResponse(data);
+    } catch (err) {
+      setSearchError(err instanceof Error ? err.message : "검색 중 오류가 발생했습니다.");
+    } finally {
+      setIsSearching(false);
+    }
+  }, [query]);
+
+  const handleClear = useCallback(() => {
+    setQuery("");
+    setSearchResponse(null);
+    setSearchError(null);
+  }, []);
+
+  /* render tile */
   const renderItem = useCallback(
     ({ item }: { item: Photo }) => (
       <PhotoTile photo={item} onPress={() => setSelectedPhoto(item)} />
     ),
     [],
   );
-
   const keyExtractor = useCallback((item: Photo) => item.id, []);
 
-  if (isLoading) {
-    return (
-      <View style={styles.centered}>
-        <ActivityIndicator size="large" color="#6366f1" />
-        <Text style={styles.loadingText}>사진 불러오는 중...</Text>
-      </View>
-    );
-  }
+  /* ─── header (pinned, custom) */
+  const ListHeader = (
+    <View style={styles.listHeader}>
+      {isSearchMode ? (
+        <View style={styles.headerRow}>
+          <Text style={styles.searchResultLabel}>
+            {isSearching
+              ? "AI가 검색 중..."
+              : searchError
+                ? "검색 오류"
+                : `'${searchResponse?.query}' 결과 ${searchResults.length}장`}
+          </Text>
+          <TouchableOpacity onPress={handleClear} style={styles.clearBtn}>
+            <Text style={styles.clearBtnText}>전체 보기</Text>
+          </TouchableOpacity>
+        </View>
+      ) : (
+        <Text style={styles.photoCount}>{allPhotos.length}장</Text>
+      )}
+    </View>
+  );
 
-  if (isError) {
-    return (
-      <View style={styles.centered}>
-        <Text style={styles.errorText}>사진을 불러올 수 없습니다.</Text>
-        <TouchableOpacity onPress={() => refetch()} style={styles.retryBtn}>
-          <Text style={styles.retryBtnText}>다시 시도</Text>
-        </TouchableOpacity>
-      </View>
-    );
-  }
+  /* ─── empty / loading states */
+  const ListEmpty = isSearching ? (
+    <View style={styles.stateBox}>
+      <ActivityIndicator size="large" color="#6366f1" />
+      <Text style={styles.stateText}>AI가 의도를 분석하고 사진을 검색하는 중...</Text>
+    </View>
+  ) : searchError ? (
+    <View style={styles.stateBox}>
+      <Text style={styles.errorText}>{searchError}</Text>
+      <TouchableOpacity onPress={handleSearch} style={styles.retryBtn}>
+        <Text style={styles.retryBtnText}>다시 시도</Text>
+      </TouchableOpacity>
+    </View>
+  ) : isSearchMode ? (
+    <View style={styles.stateBox}>
+      <Text style={styles.emptyIcon}>🔍</Text>
+      <Text style={styles.emptyTitle}>결과가 없습니다</Text>
+      <Text style={styles.emptyDesc}>다른 검색어로 시도해 보세요.</Text>
+    </View>
+  ) : isLoading ? (
+    <View style={styles.stateBox}>
+      <ActivityIndicator size="large" color="#6366f1" />
+      <Text style={styles.stateText}>사진 불러오는 중...</Text>
+    </View>
+  ) : isError ? (
+    <View style={styles.stateBox}>
+      <Text style={styles.errorText}>사진을 불러올 수 없습니다.</Text>
+      <TouchableOpacity onPress={() => refetch()} style={styles.retryBtn}>
+        <Text style={styles.retryBtnText}>다시 시도</Text>
+      </TouchableOpacity>
+    </View>
+  ) : (
+    <View style={styles.stateBox}>
+      <Text style={styles.emptyIcon}>📷</Text>
+      <Text style={styles.emptyTitle}>사진이 없습니다</Text>
+      <Text style={styles.emptyDesc}>사진을 업로드하면 여기에 표시됩니다.</Text>
+    </View>
+  );
 
-  if (photos.length === 0) {
-    return (
-      <View style={styles.centered}>
-        <Text style={styles.emptyIcon}>📷</Text>
-        <Text style={styles.emptyTitle}>사진이 없습니다</Text>
-        <Text style={styles.emptyDesc}>사진을 업로드하면 여기에 표시됩니다.</Text>
-      </View>
-    );
-  }
+  const bottomPad = insets.bottom + SEARCH_BAR_H;
 
   return (
-    <View style={styles.container}>
+    <KeyboardAvoidingView
+      style={styles.root}
+      behavior={Platform.OS === "ios" ? "padding" : undefined}
+    >
+      <StatusBar barStyle="dark-content" />
+
+      {/* ── nav header ── */}
+      <View style={[styles.navHeader, { paddingTop: insets.top }]}>
+        <Text style={styles.navTitle}>갤러리</Text>
+      </View>
+
+      {/* ── photo grid ── */}
       <FlatList
-        data={photos}
+        data={displayPhotos}
         renderItem={renderItem}
         keyExtractor={keyExtractor}
         numColumns={COLUMNS}
-        contentContainerStyle={styles.grid}
+        contentContainerStyle={[styles.grid, { paddingBottom: bottomPad + 16 }]}
         columnWrapperStyle={styles.row}
         refreshControl={
-          <RefreshControl
-            refreshing={isRefetching}
-            onRefresh={refetch}
-            tintColor="#6366f1"
-          />
+          !isSearchMode ? (
+            <RefreshControl
+              refreshing={isRefetching}
+              onRefresh={refetch}
+              tintColor="#6366f1"
+            />
+          ) : undefined
         }
-        ListHeaderComponent={
-          <Text style={styles.photoCount}>{photos.length}장</Text>
-        }
+        ListHeaderComponent={ListHeader}
+        ListEmptyComponent={ListEmpty}
       />
 
+      {/* ── bottom search bar ── */}
+      <View style={[styles.searchBar, { paddingBottom: insets.bottom + 8 }]}>
+        <View style={styles.separator} />
+        <View style={styles.searchRow}>
+          <Text style={styles.sparkle}>✦</Text>
+          <TextInput
+            ref={inputRef}
+            style={styles.searchInput}
+            placeholder="Gemini에게 추억을 물어보세요"
+            placeholderTextColor="#A5B4FC"
+            value={query}
+            onChangeText={setQuery}
+            onSubmitEditing={handleSearch}
+            returnKeyType="search"
+            autoCorrect={false}
+          />
+          {query.length > 0 && (
+            <TouchableOpacity onPress={handleClear} style={styles.clearIconBtn}>
+              <Feather name="x" size={14} color="#9CA3AF" />
+            </TouchableOpacity>
+          )}
+          <TouchableOpacity
+            onPress={handleSearch}
+            style={[styles.searchBtn, { opacity: isSearching || !query.trim() ? 0.45 : 1 }]}
+            disabled={isSearching || !query.trim()}
+          >
+            {isSearching ? (
+              <ActivityIndicator size="small" color="#fff" />
+            ) : (
+              <Feather name="search" size={16} color="#fff" />
+            )}
+          </TouchableOpacity>
+        </View>
+      </View>
+
       {selectedPhoto ? (
-        <PhotoDetail
-          photo={selectedPhoto}
-          onClose={() => setSelectedPhoto(null)}
-        />
+        <PhotoDetail photo={selectedPhoto} onClose={() => setSelectedPhoto(null)} />
       ) : null}
-    </View>
+    </KeyboardAvoidingView>
   );
 }
 
+/* ─── styles ─────────────────────────────────────────── */
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: "#FFFFFF" },
-  centered: {
-    flex: 1,
+  root: { flex: 1, backgroundColor: "#FFFFFF" },
+
+  navHeader: {
     backgroundColor: "#FFFFFF",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 12,
+    paddingHorizontal: H_PAD,
+    paddingBottom: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: "#E5E7EB",
   },
-  grid: { paddingHorizontal: H_PADDING, paddingTop: 8, paddingBottom: 24 },
+  navTitle: { fontSize: 28, fontWeight: "700", color: "#111827" },
+
+  grid: { paddingHorizontal: H_PAD, paddingTop: 8 },
   row: { gap: GAP, marginBottom: GAP },
+
+  listHeader: {
+    paddingBottom: 8,
+    paddingTop: 4,
+  },
+  headerRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  searchResultLabel: { fontSize: 13, color: "#6366f1", fontWeight: "600" },
+  clearBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 4,
+    borderRadius: 100,
+    backgroundColor: "#EEF2FF",
+  },
+  clearBtnText: { fontSize: 12, fontWeight: "600", color: "#6366f1" },
+  photoCount: { fontSize: 12, color: "#9CA3AF" },
+
   tile: {
-    width: itemSize,
-    height: itemSize,
+    width: TILE,
+    height: TILE,
     borderRadius: 18,
     overflow: "hidden",
     position: "relative",
   },
-  tileImage: {
-    width: "100%",
-    height: "100%",
-    backgroundColor: "#F3F4F6",
-  },
+  tileImage: { width: "100%", height: "100%", backgroundColor: "#F3F4F6" },
   tileOverlay: {
     position: "absolute",
     bottom: 6,
@@ -252,8 +413,16 @@ const styles = StyleSheet.create({
     borderRadius: 100,
   },
   tileLabel: { color: "#fff", fontSize: 9, fontWeight: "600", letterSpacing: 0.2 },
-  loadingText: { fontSize: 14, marginTop: 8, color: "#9CA3AF" },
-  errorText: { fontSize: 14, marginBottom: 12, color: "#EF4444" },
+
+  stateBox: {
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 12,
+    paddingVertical: 80,
+    paddingHorizontal: 32,
+  },
+  stateText: { fontSize: 14, textAlign: "center", color: "#9CA3AF" },
+  errorText: { fontSize: 14, textAlign: "center", color: "#EF4444" },
   retryBtn: {
     paddingHorizontal: 20,
     paddingVertical: 10,
@@ -261,10 +430,49 @@ const styles = StyleSheet.create({
     backgroundColor: "#6366f1",
   },
   retryBtnText: { fontWeight: "600", fontSize: 14, color: "#fff" },
-  emptyIcon: { fontSize: 48, marginBottom: 8 },
-  emptyTitle: { fontSize: 18, fontWeight: "700", color: "#111827" },
-  emptyDesc: { fontSize: 14, textAlign: "center", paddingHorizontal: 32, color: "#9CA3AF" },
-  photoCount: { fontSize: 12, color: "#9CA3AF", paddingBottom: 10, paddingTop: 4 },
+  emptyIcon: { fontSize: 44 },
+  emptyTitle: { fontSize: 17, fontWeight: "700", textAlign: "center", color: "#111827" },
+  emptyDesc: { fontSize: 14, textAlign: "center", color: "#9CA3AF", lineHeight: 20 },
+
+  /* ── search bar ── */
+  searchBar: {
+    backgroundColor: "#FFFFFF",
+  },
+  separator: {
+    height: StyleSheet.hairlineWidth,
+    backgroundColor: "#E5E7EB",
+    marginBottom: 10,
+  },
+  searchRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: H_PAD,
+    gap: 8,
+  },
+  sparkle: {
+    fontSize: 18,
+    color: "#818CF8",
+    marginRight: 2,
+  },
+  searchInput: {
+    flex: 1,
+    height: 44,
+    fontSize: 15,
+    color: "#1F2937",
+  },
+  clearIconBtn: {
+    padding: 4,
+  },
+  searchBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: "#6366f1",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+  /* ── modal ── */
   modalContainer: { flex: 1, backgroundColor: "#FFFFFF" },
   modalHeader: {
     flexDirection: "row",
@@ -280,12 +488,7 @@ const styles = StyleSheet.create({
   modalTitle: { fontSize: 15, fontWeight: "600", color: "#111827" },
   modalImage: { width: "100%", height: 360 },
   modalBody: { padding: 16, gap: 12 },
-  metaCard: {
-    borderRadius: 14,
-    padding: 14,
-    gap: 6,
-    backgroundColor: "#F9FAFB",
-  },
+  metaCard: { borderRadius: 14, padding: 14, gap: 6, backgroundColor: "#F9FAFB" },
   metaLabel: {
     fontSize: 10,
     fontWeight: "700",
@@ -295,11 +498,6 @@ const styles = StyleSheet.create({
   },
   metaValue: { fontSize: 14, lineHeight: 20, color: "#111827" },
   tagRow: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
-  tag: {
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: 100,
-    backgroundColor: "#EEF2FF",
-  },
+  tag: { paddingHorizontal: 10, paddingVertical: 4, borderRadius: 100, backgroundColor: "#EEF2FF" },
   tagText: { fontSize: 12, fontWeight: "500", color: "#6366f1" },
 });
