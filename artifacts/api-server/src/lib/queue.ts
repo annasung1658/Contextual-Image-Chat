@@ -3,13 +3,22 @@ import IORedis from "ioredis";
 import { db, photosTable, analysisQueueTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { logger } from "./logger";
+import { downloadFromR2 } from "./r2";
+import {
+  clipService,
+  geminiService,
+  evaluateGeminiRouting,
+  type ClassificationResult,
+} from "./ai-service";
 
+// ─── Env helpers ──────────────────────────────────────────────────────────────
 function requireEnv(key: string): string {
   const val = process.env[key];
   if (!val) throw new Error(`Missing required environment variable: ${key}`);
   return val;
 }
 
+// ─── Redis connection (shared) ────────────────────────────────────────────────
 let _connection: IORedis | null = null;
 
 export function getRedisConnection(): IORedis {
@@ -20,16 +29,13 @@ export function getRedisConnection(): IORedis {
       enableReadyCheck: false,
       lazyConnect: false,
     });
-    _connection.on("error", (err) => {
-      logger.error({ err }, "Redis connection error");
-    });
-    _connection.on("connect", () => {
-      logger.info("Redis connected");
-    });
+    _connection.on("error", (err) => logger.error({ err }, "Redis error"));
+    _connection.on("connect", () => logger.info("Redis connected"));
   }
   return _connection;
 }
 
+// ─── Queue ────────────────────────────────────────────────────────────────────
 export const QUEUE_NAME = "photo-analysis";
 
 export interface PhotoAnalysisJobData {
@@ -46,10 +52,7 @@ export function getPhotoQueue(): Queue<PhotoAnalysisJobData> {
       connection: getRedisConnection(),
       defaultJobOptions: {
         attempts: 3,
-        backoff: {
-          type: "exponential",
-          delay: 5000,
-        },
+        backoff: { type: "exponential", delay: 5000 },
         removeOnComplete: { count: 100 },
         removeOnFail: { count: 50 },
       },
@@ -76,11 +79,20 @@ export async function enqueuePhotoAnalysis(
     .set({ bullmqJobId: job.id ?? null })
     .where(eq(analysisQueueTable.id, queueRecordId));
 
-  logger.info({ photoId, jobId: job.id, queueRecordId }, "Photo analysis enqueued");
+  logger.info(
+    { photoId, jobId: job.id, queueRecordId },
+    "Photo analysis enqueued",
+  );
   return job.id ?? "";
 }
 
+// ─── Worker ───────────────────────────────────────────────────────────────────
 export function startPhotoWorker(): Worker<PhotoAnalysisJobData> {
+  const concurrency = parseInt(
+    process.env["WORKER_CONCURRENCY"] ?? "1",
+    10,
+  );
+
   const worker = new Worker<PhotoAnalysisJobData>(
     QUEUE_NAME,
     async (job: Job<PhotoAnalysisJobData>) => {
@@ -91,7 +103,7 @@ export function startPhotoWorker(): Worker<PhotoAnalysisJobData> {
         .set({ status: "processing", startedAt: new Date() })
         .where(eq(analysisQueueTable.id, queueRecordId));
 
-      logger.info({ photoId, jobId: job.id }, "Starting photo analysis job");
+      logger.info({ photoId, jobId: job.id, attempt: job.attemptsMade + 1 }, "Analysis job started");
 
       await processPhotoAnalysis(job);
 
@@ -100,22 +112,23 @@ export function startPhotoWorker(): Worker<PhotoAnalysisJobData> {
         .set({ status: "completed", completedAt: new Date() })
         .where(eq(analysisQueueTable.id, queueRecordId));
 
-      logger.info({ photoId, jobId: job.id }, "Photo analysis completed");
+      logger.info({ photoId, jobId: job.id }, "Analysis job completed");
     },
     {
       connection: getRedisConnection(),
-      concurrency: 3,
+      concurrency,
     },
   );
 
   worker.on("failed", async (job, err) => {
     if (!job) return;
-    const { queueRecordId } = job.data;
+    const { queueRecordId, photoId } = job.data;
+    const isFinal = job.attemptsMade >= (job.opts.attempts ?? 3);
 
     await db
       .update(analysisQueueTable)
       .set({
-        status: job.attemptsMade >= (job.opts.attempts ?? 3) ? "failed" : "pending",
+        status: isFinal ? "failed" : "pending",
         lastError: err instanceof Error ? err.message : String(err),
         lastErrorAt: new Date(),
         attemptCount: job.attemptsMade,
@@ -123,55 +136,185 @@ export function startPhotoWorker(): Worker<PhotoAnalysisJobData> {
       .where(eq(analysisQueueTable.id, queueRecordId));
 
     logger.error(
-      { jobId: job.id, photoId: job.data.photoId, err },
-      "Photo analysis job failed",
+      { jobId: job.id, photoId, attempt: job.attemptsMade, isFinal, err },
+      "Analysis job failed",
     );
   });
 
-  logger.info("Photo analysis worker started");
+  logger.info({ concurrency }, "Photo analysis worker started");
   return worker;
 }
 
+// ─── Core pipeline ────────────────────────────────────────────────────────────
 async function processPhotoAnalysis(
   job: Job<PhotoAnalysisJobData>,
 ): Promise<void> {
   const { photoId, queueRecordId } = job.data;
 
-  await job.updateProgress(10);
-
+  // ── 0. Load photo record ───────────────────────────────────────────────────
+  await job.updateProgress(5);
   const [photo] = await db
     .select()
     .from(photosTable)
     .where(eq(photosTable.id, photoId));
 
-  if (!photo) {
-    throw new Error(`Photo not found: ${photoId}`);
-  }
+  if (!photo) throw new Error(`Photo not found in DB: ${photoId}`);
 
-  await db
-    .update(analysisQueueTable)
-    .set({
-      stepsCompleted: { exif_extracted: true },
-    })
+  const [queueRecord] = await db
+    .select()
+    .from(analysisQueueTable)
     .where(eq(analysisQueueTable.id, queueRecordId));
 
-  await job.updateProgress(30);
-
-  logger.info({ photoId }, "EXIF step completed (already extracted at upload)");
-
-  await job.updateProgress(60);
+  const options = (queueRecord?.options ?? {}) as Record<string, unknown>;
+  const skipGemini = Boolean(options["skipGemini"]);
 
   logger.info(
-    { photoId },
-    "CLIP embedding step placeholder — implement with CLIP model",
+    { photoId, storageKey: photo.storageKey, skipGemini },
+    "[Step 0] Photo record loaded",
   );
 
+  // ── 1. EXIF (already done at upload) ──────────────────────────────────────
   await db
     .update(analysisQueueTable)
     .set({
-      stepsCompleted: { exif_extracted: true, clip_embedded: false, gemini_analyzed: false },
+      stepsCompleted: { exifExtracted: true, clipEmbedded: false, geminiAnalyzed: false },
     })
     .where(eq(analysisQueueTable.id, queueRecordId));
+
+  logger.info(
+    { photoId, takenAtSource: photo.takenAtSource },
+    "[Step 1] EXIF already extracted at upload — skipping",
+  );
+
+  // ── 2. Download image from R2 ──────────────────────────────────────────────
+  await job.updateProgress(15);
+  logger.info({ photoId, key: photo.storageKey }, "[Step 2] Downloading image from R2");
+
+  const imageBuffer = await downloadFromR2(photo.storageKey);
+  const mimeType = photo.mimeType ?? "image/jpeg";
+
+  logger.info(
+    { photoId, bytes: imageBuffer.length, mimeType },
+    "[Step 2] Image downloaded",
+  );
+
+  // ── 3. CLIP embedding + classification ────────────────────────────────────
+  await job.updateProgress(30);
+  logger.info({ photoId }, "[Step 3] Initializing CLIP model");
+
+  let clipEmbedding: Float32Array | null = null;
+  let classification: ClassificationResult | null = null;
+
+  try {
+    await clipService.ensureInitialized();
+
+    if (clipService.isAvailable) {
+      logger.info({ photoId }, "[Step 3] Generating 512-dim CLIP embedding");
+      clipEmbedding = await clipService.getEmbedding(imageBuffer);
+
+      logger.info({ photoId }, "[Step 3] Running CLIP classification");
+      classification = await clipService.classify(clipEmbedding);
+
+      // Persist embedding to DB
+      await db
+        .update(photosTable)
+        .set({ clipEmbedding: Array.from(clipEmbedding) })
+        .where(eq(photosTable.id, photoId));
+
+      await db
+        .update(analysisQueueTable)
+        .set({
+          stepsCompleted: { exifExtracted: true, clipEmbedded: true, geminiAnalyzed: false },
+        })
+        .where(eq(analysisQueueTable.id, queueRecordId));
+
+      logger.info(
+        {
+          photoId,
+          topCategory: classification?.topCategory,
+          topScore: classification?.topScore?.toFixed(3),
+          secondScore: classification?.secondScore?.toFixed(3),
+        },
+        "[Step 3] CLIP embedding stored and classification complete",
+      );
+    } else {
+      logger.warn({ photoId }, "[Step 3] CLIP model not available — skipping embedding");
+    }
+  } catch (err) {
+    logger.warn({ err, photoId }, "[Step 3] CLIP step failed — continuing without embedding");
+  }
+
+  // ── 4. Smart Gemini routing ────────────────────────────────────────────────
+  await job.updateProgress(60);
+
+  const routingDecision = evaluateGeminiRouting(classification, skipGemini);
+
+  logger.info(
+    {
+      photoId,
+      shouldCallGemini: routingDecision.shouldCall,
+      reason: routingDecision.reason,
+      topCategory: classification?.topCategory ?? "N/A",
+      topScore: classification?.topScore?.toFixed(3) ?? "N/A",
+    },
+    "[Step 4] Gemini routing decision",
+  );
+
+  if (routingDecision.shouldCall) {
+    try {
+      logger.info({ photoId, mimeType }, "[Step 4] Calling Gemini 1.5 Flash");
+      const geminiResult = await geminiService.analyzeImage(imageBuffer, mimeType);
+
+      // Build merged search keywords from Gemini + CLIP
+      const keywords = [
+        ...geminiResult.tags,
+        geminiResult.category,
+        ...(classification?.topCategory ? [classification.topCategory] : []),
+      ].filter((k, i, arr) => k && arr.indexOf(k) === i);
+
+      await db
+        .update(photosTable)
+        .set({
+          geminiAnalysis: geminiResult,
+          searchKeywords: keywords,
+        })
+        .where(eq(photosTable.id, photoId));
+
+      await db
+        .update(analysisQueueTable)
+        .set({
+          stepsCompleted: { exifExtracted: true, clipEmbedded: clipEmbedding !== null, geminiAnalyzed: true },
+        })
+        .where(eq(analysisQueueTable.id, queueRecordId));
+
+      logger.info(
+        {
+          photoId,
+          category: geminiResult.category,
+          tagsCount: geminiResult.tags.length,
+          hasOcrText: geminiResult.text_in_image !== null,
+          language: geminiResult.language_detected,
+        },
+        "[Step 4] Gemini analysis stored",
+      );
+    } catch (err) {
+      logger.warn({ err, photoId }, "[Step 4] Gemini analysis failed — partial result saved");
+    }
+  } else {
+    // Gemini skipped: derive keywords purely from CLIP
+    if (classification) {
+      const keywords = [classification.topCategory];
+      await db
+        .update(photosTable)
+        .set({ searchKeywords: keywords })
+        .where(eq(photosTable.id, photoId));
+
+      logger.info(
+        { photoId, keywords, reason: routingDecision.reason },
+        "[Step 4] Gemini skipped — CLIP keywords saved",
+      );
+    }
+  }
 
   await job.updateProgress(100);
 }

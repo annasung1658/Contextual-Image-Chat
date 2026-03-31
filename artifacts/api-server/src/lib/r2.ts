@@ -2,8 +2,10 @@ import {
   S3Client,
   PutObjectCommand,
   DeleteObjectCommand,
+  GetObjectCommand,
 } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+import type { Readable } from "node:stream";
 import { logger } from "./logger";
 
 function requireEnv(key: string): string {
@@ -58,6 +60,25 @@ export async function deleteFromR2(key: string): Promise<void> {
 
 export function getPublicUrl(key: string): string {
   return `${PUBLIC_URL}/${key}`;
+}
+
+export async function downloadFromR2(key: string): Promise<Buffer> {
+  const command = new GetObjectCommand({ Bucket: BUCKET, Key: key });
+  const response = await r2Client.send(command);
+
+  if (!response.Body) {
+    throw new Error(`Empty response body when downloading R2 key: ${key}`);
+  }
+
+  const stream = response.Body as Readable;
+  const chunks: Buffer[] = [];
+  for await (const chunk of stream) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array));
+  }
+
+  const buffer = Buffer.concat(chunks);
+  logger.info({ key, bytes: buffer.length }, "Downloaded file from R2");
+  return buffer;
 }
 
 export async function getPresignedUploadUrl(

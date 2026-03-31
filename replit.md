@@ -31,11 +31,48 @@
 - `src/middlewares/apiKey.ts` — `x-api-key` 헤더 인증
 - `src/routes/photos/` — 업로드 + 상태 조회 라우터
 
-## Analysis Pipeline (BullMQ Worker)
+## Analysis Pipeline (BullMQ Worker — 완전 구현)
 
-1. EXIF 추출 → 업로드 시 이미 완료
-2. CLIP 임베딩 → TODO (worker step 2)
-3. Gemini 1.5 Flash 분석 → EXIF 없을 때만 호출, TODO (worker step 3)
+파일: `src/lib/queue.ts`, `src/lib/ai-service.ts`
+
+```
+Step 0: DB에서 photo 레코드 + options 로드
+Step 1: EXIF — 업로드 시 이미 완료 (stepsCompleted.exifExtracted = true)
+Step 2: R2에서 이미지 다운로드 (downloadFromR2)
+Step 3: CLIP ONNX 임베딩 생성 (512-dim, L2 정규화)
+         └→ 7개 카테고리 Softmax 분류
+         └→ photos.clip_embedding 저장
+Step 4: Smart Gemini 라우팅
+         ├─ Top-1 Score < 0.70 → Gemini 호출
+         ├─ Top-1 - Top-2 gap < 0.15 → Gemini 호출
+         ├─ category == "문서" → Gemini 호출 (OCR)
+         └─ 그 외 → CLIP 카테고리만 저장 (Gemini 스킵)
+```
+
+## AI 서비스 (`src/lib/ai-service.ts`)
+
+- **ClipService** (Singleton): onnxruntime-node ONNX 세션, 이미지 전처리 (sharp, 224×224 CHW, CLIP mean/std 정규화), L2 정규화된 512-dim 벡터, category_embeddings.json 기반 Softmax 분류
+- **evaluateGeminiRouting()**: Softmax 조건 3가지 평가, 라우팅 결정 + 이유 반환
+- **GeminiService**: `gemini-1.5-flash`, `response_mime_type: application/json`, JSON 스키마 고정 (`description, tags, category, text_in_image, language_detected`)
+- CLIP 모델 없을 때 → 자동 폴백 (항상 Gemini 호출)
+
+## 환경변수
+
+| 변수 | 기본값 | 설명 |
+|------|--------|------|
+| `GEMINI_API_KEY` | 필수 | Google AI Studio API 키 |
+| `CLIP_MODEL_PATH` | `./models/clip-vit-base-patch32.onnx` | ONNX 모델 경로 |
+| `CLIP_CATEGORY_EMBEDDINGS_PATH` | `./models/category_embeddings.json` | 카테고리 임베딩 JSON |
+| `CLIP_MODEL_INPUT_NAME` | `pixel_values` | ONNX 입력 텐서 이름 |
+| `CLIP_MODEL_OUTPUT_NAME` | `image_embeds` | ONNX 출력 텐서 이름 |
+| `WORKER_CONCURRENCY` | `1` | BullMQ Worker 동시 처리 수 |
+
+## 배포 가이드
+
+Oracle Cloud ARM Ubuntu 배포: `docs/WORKER_SETUP.md`
+- CLIP ONNX 모델 다운로드 (HuggingFace)
+- `scripts/generate_embeddings.py` — 카테고리 임베딩 사전 계산
+- PM2 서비스 설정
 
 ## Monorepo Stack
 
