@@ -12,9 +12,11 @@
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1019.0",
     "@aws-sdk/s3-request-presigner": "^3.1019.0",
+    "@google/genai": "^1.47.0",
     "@google/generative-ai": "^0.24.1",
     "@workspace/api-zod": "workspace:*",
     "@workspace/db": "workspace:*",
+    "@workspace/integrations-gemini-ai": "workspace:*",
     "bullmq": "^5.71.1",
     "cookie-parser": "^1.4.7",
     "cors": "^2",

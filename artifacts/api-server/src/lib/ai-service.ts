@@ -1,7 +1,7 @@
 import path from "node:path";
 import fs from "node:fs";
 import sharp from "sharp";
-import { GoogleGenerativeAI } from "@google/generative-ai";
+import { ai } from "@workspace/integrations-gemini-ai";
 import { logger } from "./logger";
 
 // ─── CLIP Preprocessing Constants ─────────────────────────────────────────────
@@ -307,27 +307,14 @@ const ANALYSIS_PROMPT = `이 사진을 분석하고 아래 JSON 형식으로만 
 }`;
 
 class GeminiService {
-  private _client: GoogleGenerativeAI | null = null;
-
-  private get client(): GoogleGenerativeAI {
-    if (!this._client) {
-      const apiKey = process.env["GEMINI_API_KEY"];
-      if (!apiKey) throw new Error("GEMINI_API_KEY environment variable is not set");
-      this._client = new GoogleGenerativeAI(apiKey);
-      logger.info("[Gemini] Client initialized with gemini-1.5-flash");
-    }
-    return this._client;
-  }
-
   async analyzeImage(
     imageBuffer: Buffer,
     mimeType = "image/jpeg",
   ): Promise<GeminiAnalysisResult> {
-    const model = this.client.getGenerativeModel({
-      model: "gemini-1.5-flash",
-    });
+    logger.info("[Gemini] Calling gemini-2.5-flash via Replit AI integration");
 
-    const result = await model.generateContent({
+    const response = await ai.models.generateContent({
+      model: "gemini-2.5-flash",
       contents: [
         {
           role: "user",
@@ -342,15 +329,19 @@ class GeminiService {
           ],
         },
       ],
-      generationConfig: {
+      config: {
         responseMimeType: "application/json",
         temperature: 0.2,
-        maxOutputTokens: 1024,
+        maxOutputTokens: 8192,
       },
     });
 
-    const text = result.response.text().trim();
+    const text = (response.text ?? "").trim();
     logger.debug({ responseLen: text.length }, "[Gemini] Raw response received");
+
+    if (!text) {
+      throw new Error("Gemini returned an empty response");
+    }
 
     let parsed: unknown;
     try {

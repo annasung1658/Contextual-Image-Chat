@@ -170,8 +170,10 @@ R2_SECRET_ACCESS_KEY=your_secret_key
 R2_BUCKET_NAME=your_bucket
 R2_PUBLIC_URL=https://pub-xxxx.r2.dev
 
-# ─── Gemini ──────────────────────────────────────────────────
-GEMINI_API_KEY=your_gemini_api_key
+# ─── Gemini (Replit AI Integration — API 키 불필요) ───────────
+AI_INTEGRATIONS_GEMINI_BASE_URL=<자동 설정됨>
+AI_INTEGRATIONS_GEMINI_API_KEY=<자동 설정됨>
+# 모델: gemini-2.5-flash (Replit AI Integration 경유)
 
 # ─── CLIP 모델 경로 ──────────────────────────────────────────
 CLIP_MODEL_PATH=./models/clip-vit-base-patch32.onnx

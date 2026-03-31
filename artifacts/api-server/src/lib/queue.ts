@@ -166,7 +166,8 @@ async function processPhotoAnalysis(
     .where(eq(analysisQueueTable.id, queueRecordId));
 
   const options = (queueRecord?.options ?? {}) as Record<string, unknown>;
-  const skipGemini = Boolean(options["skipGemini"]);
+  // Support both camelCase (skipGemini) and snake_case (skip_gemini) for compatibility
+  const skipGemini = Boolean(options["skipGemini"] ?? options["skip_gemini"]);
 
   logger.info(
     { photoId, storageKey: photo.storageKey, skipGemini },
