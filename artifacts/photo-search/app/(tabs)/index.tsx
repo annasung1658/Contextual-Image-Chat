@@ -22,7 +22,7 @@ import {
   Modal,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { apiFetch, API_BASE_URL, USER_ID, API_KEY } from "@/constants/api";
 
 /* ─── types ─────────────────────────────────────────── */
@@ -166,7 +166,6 @@ function PhotoTile({ photo, onPress }: { photo: Photo; onPress: () => void }) {
 /* ─── Main Screen ────────────────────────────────────── */
 export default function GalleryScreen() {
   const insets = useSafeAreaInsets();
-  const queryClient = useQueryClient();
   const inputRef = useRef<TextInput>(null);
 
   const [selectedPhoto, setSelectedPhoto] = useState<Photo | null>(null);
@@ -177,6 +176,18 @@ export default function GalleryScreen() {
   const [isUploading, setIsUploading] = useState(false);
 
   const isSearchMode = searchResponse !== null || isSearching;
+
+  /* all photos — declared early so refetch is available in handleUpload */
+  const { data, isLoading, isError, refetch, isRefetching } = useQuery({
+    queryKey: ["photos"],
+    queryFn: () => apiFetch<{ photos: Photo[] }>("/photos?limit=200"),
+    retry: 2,
+    staleTime: 30_000,
+  });
+
+  const allPhotos = data?.photos ?? [];
+  const searchResults: SearchResult[] = searchResponse?.results ?? [];
+  const displayPhotos: Photo[] = isSearchMode ? searchResults : allPhotos;
 
   /* ── upload ── */
   const handleUpload = useCallback(async () => {
@@ -229,24 +240,15 @@ export default function GalleryScreen() {
         throw new Error(`업로드 실패: ${body}`);
       }
 
-      await queryClient.invalidateQueries({ queryKey: ["photos"] });
       Alert.alert("업로드 완료", "사진이 업로드되었습니다. AI 분석이 곧 시작됩니다.");
+      refetch().catch(() => {});
     } catch (err) {
       Alert.alert("오류", err instanceof Error ? err.message : "업로드 중 오류가 발생했습니다.");
     } finally {
       setIsUploading(false);
     }
-  }, [queryClient]);
+  }, [refetch]);
 
-  /* all photos */
-  const { data, isLoading, isError, refetch, isRefetching } = useQuery({
-    queryKey: ["photos"],
-    queryFn: () => apiFetch<{ photos: Photo[] }>("/photos?limit=200"),
-  });
-
-  const allPhotos = data?.photos ?? [];
-  const searchResults: SearchResult[] = searchResponse?.results ?? [];
-  const displayPhotos: Photo[] = isSearchMode ? searchResults : allPhotos;
 
   /* search */
   const handleSearch = useCallback(async () => {
