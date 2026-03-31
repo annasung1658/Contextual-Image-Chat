@@ -200,52 +200,64 @@ export default function GalleryScreen() {
     const result = await ImagePicker.launchImageLibraryAsync({
       mediaTypes: ["images"],
       quality: 0.85,
-      allowsMultipleSelection: false,
+      allowsMultipleSelection: true,
+      selectionLimit: 20,
     });
 
-    if (result.canceled || !result.assets?.[0]) return;
+    if (result.canceled || !result.assets?.length) return;
 
-    const asset = result.assets[0];
+    const assets = result.assets;
     setIsUploading(true);
+    let successCount = 0;
+    let failCount = 0;
 
-    try {
-      const formData = new FormData();
+    for (const asset of assets) {
+      try {
+        const formData = new FormData();
 
-      if (Platform.OS === "web") {
-        const response = await fetch(asset.uri);
-        const blob = await response.blob();
-        const filename = asset.fileName ?? `photo_${Date.now()}.jpg`;
-        formData.append("photo", blob, filename);
-      } else {
-        const filename = asset.fileName ?? `photo_${Date.now()}.jpg`;
-        formData.append("photo", {
-          uri: asset.uri,
-          name: filename,
-          type: asset.mimeType ?? "image/jpeg",
-        } as unknown as Blob);
+        if (Platform.OS === "web") {
+          const fetchRes = await fetch(asset.uri);
+          const blob = await fetchRes.blob();
+          const filename = asset.fileName ?? `photo_${Date.now()}.jpg`;
+          formData.append("photo", blob, filename);
+        } else {
+          const filename = asset.fileName ?? `photo_${Date.now()}.jpg`;
+          formData.append("photo", {
+            uri: asset.uri,
+            name: filename,
+            type: asset.mimeType ?? "image/jpeg",
+          } as unknown as Blob);
+        }
+
+        const uploadUrl = `${API_BASE_URL}/api/photos/upload`;
+        const uploadRes = await fetch(uploadUrl, {
+          method: "POST",
+          headers: { "x-api-key": API_KEY, "x-user-id": USER_ID },
+          body: formData,
+        });
+
+        if (!uploadRes.ok) {
+          const body = await uploadRes.text();
+          throw new Error(body);
+        }
+        successCount++;
+      } catch {
+        failCount++;
       }
+    }
 
-      const uploadUrl = `${API_BASE_URL}/api/photos/upload`;
-      const uploadRes = await fetch(uploadUrl, {
-        method: "POST",
-        headers: {
-          "x-api-key": API_KEY,
-          "x-user-id": USER_ID,
-        },
-        body: formData,
-      });
+    setIsUploading(false);
 
-      if (!uploadRes.ok) {
-        const body = await uploadRes.text();
-        throw new Error(`업로드 실패: ${body}`);
-      }
-
-      Alert.alert("업로드 완료", "사진이 업로드되었습니다. AI 분석이 곧 시작됩니다.");
-      refetch().catch(() => {});
-    } catch (err) {
-      Alert.alert("오류", err instanceof Error ? err.message : "업로드 중 오류가 발생했습니다.");
-    } finally {
-      setIsUploading(false);
+    if (successCount > 0) {
+      const msg =
+        failCount > 0
+          ? `${successCount}장 업로드 완료, ${failCount}장 실패. AI 분석이 곧 시작됩니다.`
+          : `${successCount}장 업로드 완료! AI 분석이 곧 시작됩니다.`;
+      Alert.alert("업로드 완료", msg, [
+        { text: "확인", onPress: () => refetch().catch(() => {}) },
+      ]);
+    } else {
+      Alert.alert("오류", "업로드에 실패했습니다. 다시 시도해 주세요.");
     }
   }, [refetch]);
 
@@ -258,14 +270,14 @@ export default function GalleryScreen() {
     setSearchError(null);
     setSearchResponse(null);
     try {
-      const data = await apiFetch<SearchResponse>("/search", {
+      const searchData = await apiFetch<SearchResponse>("/search", {
         method: "POST",
         body: JSON.stringify({
           query: query.trim(),
           userId: "ec92dd11-97fc-4993-8595-0bc1deb64472",
         }),
       });
-      setSearchResponse(data);
+      setSearchResponse(searchData);
     } catch (err) {
       setSearchError(err instanceof Error ? err.message : "검색 중 오류가 발생했습니다.");
     } finally {
