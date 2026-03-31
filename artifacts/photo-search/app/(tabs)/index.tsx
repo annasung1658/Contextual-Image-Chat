@@ -22,7 +22,7 @@ import {
   Modal,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiFetch, API_BASE_URL, USER_ID, API_KEY } from "@/constants/api";
 
 /* ─── types ─────────────────────────────────────────── */
@@ -166,6 +166,7 @@ function PhotoTile({ photo, onPress }: { photo: Photo; onPress: () => void }) {
 /* ─── Main Screen ────────────────────────────────────── */
 export default function GalleryScreen() {
   const insets = useSafeAreaInsets();
+  const queryClient = useQueryClient();
   const inputRef = useRef<TextInput>(null);
 
   const [selectedPhoto, setSelectedPhoto] = useState<Photo | null>(null);
@@ -183,6 +184,7 @@ export default function GalleryScreen() {
     queryFn: () => apiFetch<{ photos: Photo[] }>("/photos?limit=200"),
     retry: 2,
     staleTime: 30_000,
+    placeholderData: keepPreviousData,
   });
 
   const allPhotos = data?.photos ?? [];
@@ -254,12 +256,17 @@ export default function GalleryScreen() {
           ? `${successCount}장 업로드 완료, ${failCount}장 실패. AI 분석이 곧 시작됩니다.`
           : `${successCount}장 업로드 완료! AI 분석이 곧 시작됩니다.`;
       Alert.alert("업로드 완료", msg, [
-        { text: "확인", onPress: () => refetch().catch(() => {}) },
+        {
+          text: "확인",
+          onPress: () => {
+            queryClient.invalidateQueries({ queryKey: ["photos"] }).catch(() => {});
+          },
+        },
       ]);
     } else {
       Alert.alert("오류", "업로드에 실패했습니다. 다시 시도해 주세요.");
     }
-  }, [refetch]);
+  }, [queryClient]);
 
 
   /* search */
@@ -346,7 +353,7 @@ export default function GalleryScreen() {
       <ActivityIndicator size="large" color="#6366f1" />
       <Text style={styles.stateText}>사진 불러오는 중...</Text>
     </View>
-  ) : isError ? (
+  ) : isError && allPhotos.length === 0 ? (
     <View style={styles.stateBox}>
       <Text style={styles.errorText}>사진을 불러올 수 없습니다.</Text>
       <TouchableOpacity onPress={() => refetch()} style={styles.retryBtn}>
