@@ -1,5 +1,6 @@
 const { getDefaultConfig } = require("expo/metro-config");
 const path = require("path");
+const http = require("http");
 
 const projectRoot = __dirname;
 const workspaceRoot = path.resolve(projectRoot, "../..");
@@ -17,5 +18,58 @@ config.resolver.blockList = [
   /node_modules\/.pnpm\/@smithy[^/]*\/[^/]*_tmp_[^/]*/,
   /node_modules\/.pnpm\/@aws-sdk[^/]*\/[^/]*_tmp_[^/]*/,
 ];
+
+const API_SERVER_PORT = 8080;
+
+config.server = config.server || {};
+config.server.enhanceMiddleware = (metroMiddleware) => {
+  return (req, res, next) => {
+    if (req.url && req.url.startsWith("/api-proxy")) {
+      const targetPath = req.url.replace(/^\/api-proxy/, "");
+
+      const options = {
+        hostname: "localhost",
+        port: API_SERVER_PORT,
+        path: targetPath,
+        method: req.method,
+        headers: Object.assign({}, req.headers, {
+          host: `localhost:${API_SERVER_PORT}`,
+        }),
+      };
+
+      delete options.headers["content-length"];
+
+      const proxyReq = http.request(options, (proxyRes) => {
+        const headers = Object.assign({}, proxyRes.headers);
+        delete headers["transfer-encoding"];
+
+        res.writeHead(proxyRes.statusCode || 200, {
+          ...headers,
+          "Access-Control-Allow-Origin": req.headers.origin || "*",
+          "Access-Control-Allow-Credentials": "true",
+          "Access-Control-Allow-Methods":
+            "GET,POST,PUT,DELETE,OPTIONS,PATCH",
+          "Access-Control-Allow-Headers":
+            "Content-Type,Authorization,x-api-key,x-user-id",
+        });
+        proxyRes.pipe(res, { end: true });
+      });
+
+      proxyReq.on("error", (err) => {
+        console.error("[API Proxy] Error:", err.message);
+        res.writeHead(502);
+        res.end(JSON.stringify({ error: "Proxy error: " + err.message }));
+      });
+
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        req.pipe(proxyReq, { end: true });
+      } else {
+        proxyReq.end();
+      }
+    } else {
+      metroMiddleware(req, res, next);
+    }
+  };
+};
 
 module.exports = config;

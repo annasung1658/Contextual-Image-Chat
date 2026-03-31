@@ -150,6 +150,48 @@ router.post(
   },
 );
 
+// ── GET /api/photos — List all photos for a user ──────────────────────────────
+router.get(
+  "/photos",
+  requireApiKey,
+  async (req, res): Promise<void> => {
+    const rawUserId = req.headers["x-user-id"];
+    const userId = Array.isArray(rawUserId) ? rawUserId[0] : rawUserId;
+    if (!userId) {
+      res.status(400).json({ error: "Missing x-user-id header" });
+      return;
+    }
+
+    const { limit = "100", offset = "0" } = req.query as Record<string, string>;
+    const limitNum = Math.min(parseInt(limit, 10) || 100, 500);
+    const offsetNum = parseInt(offset, 10) || 0;
+
+    const { desc } = await import("drizzle-orm");
+    const photos = await db
+      .select({
+        id: photosTable.id,
+        storageUrl: photosTable.storageUrl,
+        thumbnailUrl: photosTable.thumbnailUrl,
+        takenAt: photosTable.takenAt,
+        searchKeywords: photosTable.searchKeywords,
+        geminiAnalysis: photosTable.geminiAnalysis,
+        locationName: photosTable.locationName,
+        latitude: photosTable.latitude,
+        longitude: photosTable.longitude,
+        isFavorite: photosTable.isFavorite,
+        createdAt: photosTable.createdAt,
+      })
+      .from(photosTable)
+      .where(eq(photosTable.userId, userId))
+      .orderBy(desc(photosTable.takenAt), desc(photosTable.createdAt))
+      .limit(limitNum)
+      .offset(offsetNum);
+
+    res.json({ photos, limit: limitNum, offset: offsetNum });
+  },
+);
+
+// ── GET /api/photos/:photoId/status ───────────────────────────────────────────
 router.get(
   "/photos/:photoId/status",
   requireApiKey,

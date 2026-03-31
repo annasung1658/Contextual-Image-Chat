@@ -377,6 +377,38 @@ class ClipService {
   }
 
   /**
+   * Encode a text query into a 512-dim L2-normalized embedding.
+   * Runs a single forward pass with dummy image + 1 text, extracts text_embeds.
+   * Used for semantic vector search against stored photo embeddings.
+   */
+  async getTextEmbedding(text: string): Promise<Float32Array | null> {
+    if (!this.session || !this.ort || !this.hasTextInputs || !this.tokenizer) {
+      logger.warn("[CLIP] getTextEmbedding: model or tokenizer not available");
+      return null;
+    }
+
+    const { inputIds, attentionMask } = this.tokenizer.encode(text);
+
+    // Dummy neutral image: pixel value ~127 normalizes to ~0 for CLIP
+    const dummyPixels = new Float32Array(3 * IMG_SIZE * IMG_SIZE).fill(0);
+
+    const feeds: Record<string, unknown> = {
+      pixel_values: new this.ort.Tensor("float32", dummyPixels, [1, 3, IMG_SIZE, IMG_SIZE]),
+      input_ids: new this.ort.Tensor("int64", inputIds, [1, MAX_SEQ_LEN]),
+      attention_mask: new this.ort.Tensor("int64", attentionMask, [1, MAX_SEQ_LEN]),
+    };
+
+    const outputs = await this.session.run(feeds);
+    const textEmbedsOutput = outputs["text_embeds"];
+    if (!textEmbedsOutput) {
+      logger.warn("[CLIP] text_embeds output missing");
+      return null;
+    }
+
+    return l2Normalize(new Float32Array(textEmbedsOutput.data));
+  }
+
+  /**
    * Kept for backward compatibility with queue.ts.
    * Returns only the image embedding (classification is dropped).
    */
@@ -590,6 +622,59 @@ class GeminiService {
   }
 }
 
+// ─── Search Intent ────────────────────────────────────────────────────────────
+export interface SearchIntent {
+  startDate: string | null;
+  endDate: string | null;
+  keywords: string[];
+  category: string | null;
+  clipQuery: string | null;
+  searchVectorRequired: boolean;
+}
+
+const INTENT_PROMPT = `사용자의 사진 검색 질문을 분석하여 아래 JSON 형식으로만 응답하세요. JSON 외 다른 텍스트는 절대 포함하지 마세요.
+
+{
+  "startDate": "YYYY-MM-DD 또는 null",
+  "endDate": "YYYY-MM-DD 또는 null",
+  "keywords": ["검색어1", "검색어2"],
+  "category": "음식|풍경|문서|사람|동물|사물|화면캡처|기타 중 하나 또는 null",
+  "clipQuery": "CLIP 모델용 영어 검색 구문 (예: 'a photo of a dog playing')",
+  "searchVectorRequired": true
+}
+
+규칙:
+- 날짜 표현(작년, 이번 달, 2024년 등)이 있으면 startDate/endDate를 설정. 없으면 null.
+- keywords는 사진에서 찾아야 할 핵심 개념들 (한국어).
+- clipQuery는 CLIP 이미지-텍스트 모델용 영어 설명문 (항상 'a photo of ...' 형태, 영어만).
+- searchVectorRequired는 의미론적 검색이 필요할 때 true (거의 항상 true).
+- 오늘 날짜: ${new Date().toISOString().slice(0, 10)}`;
+
 // ─── Exports ──────────────────────────────────────────────────────────────────
 export const clipService = ClipService.getInstance();
 export const geminiService = new GeminiService();
+
+export async function parseSearchIntent(query: string): Promise<SearchIntent> {
+  const client = (geminiService as unknown as { client: GoogleGenAI }).client;
+  const model =
+    process.env["GEMINI_MODEL"] ??
+    (GEMINI_USE_INTEGRATION ? "gemini-2.5-flash" : "gemini-2.0-flash");
+
+  const response = await client.models.generateContent({
+    model,
+    contents: [{ role: "user", parts: [{ text: `${INTENT_PROMPT}\n\n검색 질문: "${query}"` }] }],
+    config: { responseMimeType: "application/json", temperature: 0.1 },
+  });
+
+  const text = (response.text ?? "").trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+  const parsed = JSON.parse(text) as Partial<SearchIntent>;
+
+  return {
+    startDate: typeof parsed.startDate === "string" && parsed.startDate !== "null" ? parsed.startDate : null,
+    endDate: typeof parsed.endDate === "string" && parsed.endDate !== "null" ? parsed.endDate : null,
+    keywords: Array.isArray(parsed.keywords) ? (parsed.keywords as unknown[]).filter((k): k is string => typeof k === "string") : [],
+    category: typeof parsed.category === "string" && parsed.category !== "null" ? parsed.category : null,
+    clipQuery: typeof (parsed as Partial<SearchIntent>).clipQuery === "string" ? (parsed as Partial<SearchIntent>).clipQuery! : null,
+    searchVectorRequired: parsed.searchVectorRequired !== false,
+  };
+}

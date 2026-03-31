@@ -25,7 +25,14 @@ app.use(
     },
   }),
 );
-app.use(cors());
+const corsOptions: cors.CorsOptions = {
+  origin: true,
+  credentials: true,
+  methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"],
+  allowedHeaders: ["Content-Type", "Authorization", "x-api-key", "x-user-id"],
+};
+app.use(cors(corsOptions));
+app.options("/{*path}", cors(corsOptions));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
