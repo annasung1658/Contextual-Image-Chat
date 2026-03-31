@@ -180,13 +180,27 @@ export default function GalleryScreen() {
 
   const isSearchMode = searchResponse !== null || isSearching;
 
-  const { data, isLoading, isError, refetch, isRefetching } = useQuery({
+  const { data, isLoading, isError, error, refetch, isRefetching } = useQuery({
     queryKey: ["photos"],
-    queryFn: () => apiFetch<{ photos: Photo[] }>("/photos?limit=200"),
+    queryFn: async () => {
+      console.log("[Gallery] Fetching photos from:", `${API_BASE_URL}/api/photos?limit=200`);
+      try {
+        const result = await apiFetch<{ photos: Photo[] }>("/photos?limit=200");
+        console.log("[Gallery] Photos loaded:", result?.photos?.length ?? 0);
+        return result;
+      } catch (err) {
+        console.error("[Gallery] Photos fetch FAILED:", String(err));
+        throw err;
+      }
+    },
     retry: 2,
     staleTime: 30_000,
     placeholderData: keepPreviousData,
   });
+
+  useEffect(() => {
+    if (error) console.error("[Gallery] Query error state:", String(error));
+  }, [error]);
 
   /* sync to local state only on successful response */
   useEffect(() => {
@@ -240,14 +254,17 @@ export default function GalleryScreen() {
         }
 
         const uploadUrl = `${API_BASE_URL}/api/photos/upload`;
+        console.log("[Upload] POST →", uploadUrl);
         const uploadRes = await fetch(uploadUrl, {
           method: "POST",
           headers: { "x-api-key": API_KEY, "x-user-id": USER_ID },
           body: formData,
         });
 
+        console.log("[Upload] Response status:", uploadRes.status);
         if (!uploadRes.ok) {
           const body = await uploadRes.text();
+          console.error("[Upload] Failed:", body);
           throw new Error(body);
         }
         successCount++;
