@@ -11,8 +11,31 @@
 - **Main AI**: Gemini 1.5 Flash (이미지 분석, 키워드 추출)
 - **Vector Search**: CLIP (이미지 임베딩, 시맨틱 검색)
 - **Database**: PostgreSQL + pgvector + Drizzle ORM
-- **Storage**: Cloudflare R2
-- **Queue**: BullMQ (Redis 기반, 비동기 사진 분석)
+- **Storage**: Cloudflare R2 (`@aws-sdk/client-s3`)
+- **Queue**: BullMQ + IORedis (비동기 사진 분석 워커)
+- **EXIF**: exifr (촬영 일시/GPS 추출, 업로드 시 즉시 처리)
+
+## API Endpoints
+
+- `POST /api/photos/upload` — 멀티파트 업로드 → R2 저장 → EXIF 추출 → DB 저장 → BullMQ 큐 등록
+  - Header: `x-api-key`, `x-user-id`
+  - Body: `multipart/form-data`, 필드명 `photo`, 최대 30MB
+  - Response: `{ photoId, storageUrl, takenAt, takenAtSource, latitude, longitude, queueId, analysisStatus }`
+- `GET /api/photos/:photoId/status` — 분석 진행 상태 조회
+
+## Backend Modules
+
+- `src/lib/r2.ts` — Cloudflare R2 업로드/삭제/Presigned URL
+- `src/lib/exif.ts` — EXIF 추출 (exifr), `takenAtSource: exif | upload_time`
+- `src/lib/queue.ts` — BullMQ Queue + Worker (concurrency 3, 3회 재시도, 지수 백오프)
+- `src/middlewares/apiKey.ts` — `x-api-key` 헤더 인증
+- `src/routes/photos/` — 업로드 + 상태 조회 라우터
+
+## Analysis Pipeline (BullMQ Worker)
+
+1. EXIF 추출 → 업로드 시 이미 완료
+2. CLIP 임베딩 → TODO (worker step 2)
+3. Gemini 1.5 Flash 분석 → EXIF 없을 때만 호출, TODO (worker step 3)
 
 ## Monorepo Stack
 

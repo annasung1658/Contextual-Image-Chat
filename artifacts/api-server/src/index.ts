@@ -1,5 +1,6 @@
 import app from "./app";
 import { logger } from "./lib/logger";
+import { startPhotoWorker } from "./lib/queue";
 
 const rawPort = process.env["PORT"];
 
@@ -14,6 +15,20 @@ const port = Number(rawPort);
 if (Number.isNaN(port) || port <= 0) {
   throw new Error(`Invalid PORT value: "${rawPort}"`);
 }
+
+const worker = startPhotoWorker();
+
+process.on("SIGTERM", async () => {
+  logger.info("SIGTERM received, shutting down gracefully");
+  await worker.close();
+  process.exit(0);
+});
+
+process.on("SIGINT", async () => {
+  logger.info("SIGINT received, shutting down gracefully");
+  await worker.close();
+  process.exit(0);
+});
 
 app.listen(port, (err) => {
   if (err) {
