@@ -47,3 +47,8 @@ Thumbs.db
 # Replit
 .cache/
 .local/
+
+# ML Models (large binary files — download separately via scripts/download-model.js)
+/models/
+*.onnx
+*.onnx.tmp

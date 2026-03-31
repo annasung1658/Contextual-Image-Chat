@@ -210,11 +210,10 @@ async function processPhotoAnalysis(
     await clipService.ensureInitialized();
 
     if (clipService.isAvailable) {
-      logger.info({ photoId }, "[Step 3] Generating 512-dim CLIP embedding");
-      clipEmbedding = await clipService.getEmbedding(imageBuffer);
-
-      logger.info({ photoId }, "[Step 3] Running CLIP classification");
-      classification = await clipService.classify(clipEmbedding);
+      logger.info({ photoId }, "[Step 3] Generating 512-dim CLIP embedding + classification");
+      const result = await clipService.getClassification(imageBuffer);
+      clipEmbedding = result.embedding;
+      classification = result.classification;
 
       // Persist embedding to DB
       await db

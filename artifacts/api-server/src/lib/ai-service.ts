@@ -1,7 +1,18 @@
+/**
+ * AI Service — CLIP + Gemini
+ *
+ * Pipeline:
+ *   image → CLIP (ViT-B/32, combined ONNX) → 512-dim embedding
+ *        → cosine similarity vs category text embeddings
+ *        → softmax classification
+ *        → smart routing decision
+ *        → Gemini (if needed, via GEMINI_API_KEY)
+ */
 import path from "node:path";
 import fs from "node:fs";
 import sharp from "sharp";
-import { ai } from "@workspace/integrations-gemini-ai";
+import { GoogleGenAI } from "@google/genai";
+import { ClipTokenizer } from "./clip-tokenizer";
 import { logger } from "./logger";
 
 // ─── CLIP Preprocessing Constants ─────────────────────────────────────────────
@@ -17,15 +28,30 @@ export const CATEGORIES = [
   "사람",
   "동물",
   "사물",
+  "화면캡처",
   "기타",
 ] as const;
 export type Category = (typeof CATEGORIES)[number];
 
-const DOCUMENT_CATEGORIES = new Set<Category>(["문서"]);
+/**
+ * English prompts for each category.
+ * CLIP was trained on English text, so English prompts produce better embeddings.
+ */
+const CATEGORY_PROMPTS: Record<Category, string> = {
+  음식: "a photo of food or a meal",
+  풍경: "a photo of a landscape or scenery",
+  문서: "a photo of a printed document or paper with text",
+  사람: "a photo of a person or people",
+  동물: "a photo of an animal or pet",
+  사물: "a photo of objects or everyday items",
+  화면캡처: "a screenshot of a computer screen or mobile application",
+  기타: "a photo",
+};
 
 // ─── Smart Routing Thresholds ─────────────────────────────────────────────────
-const CONFIDENCE_THRESHOLD = 0.7; // Top-1 below this → Gemini
-const AMBIGUITY_GAP = 0.15; // Top-1 vs Top-2 gap below this → Gemini
+const CONFIDENCE_THRESHOLD = 0.7; // Condition A: top-1 below this → Gemini
+const AMBIGUITY_GAP = 0.15; // Condition B: top-1 minus top-2 below this → Gemini
+const DOCUMENT_CATEGORIES = new Set<Category>(["문서", "화면캡처"]); // Condition C
 
 // ─── Public Interfaces ────────────────────────────────────────────────────────
 export interface ClassificationResult {
@@ -70,26 +96,48 @@ function softmax(scores: number[]): number[] {
   return exps.map((e) => e / total);
 }
 
-// ─── ONNX Session type shim ────────────────────────────────────────────────────
+// ─── ONNX session shim (onnxruntime-node runtime types) ───────────────────────
+interface OrtTensor {
+  data: Float32Array;
+  dims: number[];
+}
 interface OrtSession {
-  run(feeds: Record<string, unknown>): Promise<Record<string, { data: Float32Array }>>;
+  readonly inputNames: readonly string[];
+  readonly outputNames: readonly string[];
+  run(
+    feeds: Record<string, unknown>,
+  ): Promise<Record<string, OrtTensor>>;
 }
 interface OrtModule {
   InferenceSession: {
     create(
-      path: string,
+      modelPath: string,
       options: Record<string, unknown>,
     ): Promise<OrtSession>;
   };
-  Tensor: new (type: string, data: Float32Array, dims: number[]) => unknown;
+  Tensor: new (
+    type: string,
+    data: Float32Array | Int32Array | BigInt64Array,
+    dims: number[],
+  ) => unknown;
 }
 
 // ─── CLIP Service (Singleton) ─────────────────────────────────────────────────
 class ClipService {
   private static _inst: ClipService;
+
   private ort: OrtModule | null = null;
   private session: OrtSession | null = null;
-  private categoryEmbeddings: Map<Category, Float32Array> | null = null;
+  private tokenizer: ClipTokenizer | null = null;
+
+  // Flags discovered at init time
+  private hasTextInputs = false; // combined model?
+  private hasImageEmbeds = false;
+  private hasLogitsPerImage = false;
+
+  // Tokenized sequences for all 8 categories (computed at startup)
+  private categoryTokens: Array<{ inputIds: BigInt64Array; attentionMask: BigInt64Array }> = [];
+
   private _ready = false;
   private _initPromise: Promise<void> | null = null;
 
@@ -106,7 +154,7 @@ class ClipService {
   }
 
   private async _init(): Promise<void> {
-    // Step 1: Load onnxruntime-node
+    // 1. Load onnxruntime-node
     try {
       this.ort = (await import("onnxruntime-node")) as unknown as OrtModule;
       logger.info("[CLIP] onnxruntime-node loaded");
@@ -115,19 +163,22 @@ class ClipService {
       return;
     }
 
-    // Step 2: Load ONNX model
+    // 2. Locate model file
+    // Default path relative to the api-server working directory (artifacts/api-server/)
+    // Goes up two levels to workspace root, then into models/clip/
     const modelPath =
       process.env["CLIP_MODEL_PATH"] ??
-      path.resolve("./models/clip-vit-base-patch32.onnx");
+      path.resolve("../../models/clip/model_quantized.onnx");
 
     if (!fs.existsSync(modelPath)) {
       logger.warn(
         { modelPath },
-        "[CLIP] Model file not found — CLIP disabled. See docs/WORKER_SETUP.md",
+        "[CLIP] Model file not found — run `node scripts/download-model.js` first",
       );
       return;
     }
 
+    // 3. Create ONNX session
     try {
       this.session = await this.ort.InferenceSession.create(modelPath, {
         executionProviders: ["cpu"],
@@ -136,50 +187,81 @@ class ClipService {
         interOpNumThreads: 1,
         intraOpNumThreads: 2,
       });
-      logger.info({ modelPath }, "[CLIP] ONNX session created successfully");
     } catch (err) {
-      logger.warn({ err, modelPath }, "[CLIP] Failed to create ONNX session — CLIP disabled");
+      logger.warn({ err, modelPath }, "[CLIP] Failed to create ONNX session");
       return;
     }
 
-    // Step 3: Load category embeddings
-    const embeddingsPath =
-      process.env["CLIP_CATEGORY_EMBEDDINGS_PATH"] ??
-      path.resolve("./models/category_embeddings.json");
+    // 4. Probe model structure
+    const inputs = [...this.session.inputNames];
+    const outputs = [...this.session.outputNames];
+    this.hasTextInputs = inputs.includes("input_ids");
+    this.hasImageEmbeds = outputs.includes("image_embeds");
+    this.hasLogitsPerImage = outputs.includes("logits_per_image");
 
-    if (fs.existsSync(embeddingsPath)) {
-      try {
-        const raw = JSON.parse(
-          fs.readFileSync(embeddingsPath, "utf-8"),
-        ) as Record<string, number[]>;
-        this.categoryEmbeddings = new Map();
-        for (const [cat, vec] of Object.entries(raw)) {
-          this.categoryEmbeddings.set(cat as Category, new Float32Array(vec));
-        }
-        logger.info(
-          { categories: [...this.categoryEmbeddings.keys()] },
-          "[CLIP] Category embeddings loaded",
-        );
-      } catch (err) {
-        logger.warn({ err }, "[CLIP] Failed to load category embeddings — classification disabled");
-      }
+    logger.info(
+      { inputs, outputs, hasTextInputs: this.hasTextInputs, hasLogitsPerImage: this.hasLogitsPerImage },
+      "[CLIP] 모델 로드 완료",
+    );
+
+    // 5. Load tokenizer + pre-tokenize category prompts (combined model only)
+    if (this.hasTextInputs) {
+      await this._loadTokenizerAndTokenize();
     } else {
-      logger.warn(
-        { embeddingsPath },
-        "[CLIP] category_embeddings.json not found — all images will route to Gemini",
-      );
+      logger.info("[CLIP] Vision-only model detected — classification not supported");
     }
 
     this._ready = true;
+    logger.info("[CLIP] 초기화 완료 — 준비됨");
+  }
+
+  /**
+   * Load tokenizer and pre-tokenize all 8 category prompts.
+   * No model inference needed at startup — we run the model at inference time
+   * with the image + all 8 category texts simultaneously.
+   */
+  private async _loadTokenizerAndTokenize(): Promise<void> {
+    const tokenizerPath =
+      process.env["CLIP_TOKENIZER_PATH"] ??
+      path.resolve("../../models/clip/tokenizer.json");
+
+    if (!fs.existsSync(tokenizerPath)) {
+      logger.warn(
+        { tokenizerPath },
+        "[CLIP] tokenizer.json not found — classification unavailable",
+      );
+      return;
+    }
+
+    try {
+      this.tokenizer = ClipTokenizer.fromFile(tokenizerPath);
+      logger.info({ tokenizerPath }, "[CLIP] Tokenizer loaded");
+    } catch (err) {
+      logger.warn({ err }, "[CLIP] Failed to load tokenizer");
+      return;
+    }
+
+    // Tokenize all category prompts at startup (no model inference yet)
+    this.categoryTokens = CATEGORIES.map((cat) =>
+      this.tokenizer!.encode(CATEGORY_PROMPTS[cat]),
+    );
+
+    logger.info(
+      { count: this.categoryTokens.length, categories: [...CATEGORIES] },
+      "[CLIP] Category prompts tokenized — ready for inference",
+    );
   }
 
   get isAvailable(): boolean {
     return this._ready && this.session !== null;
   }
 
-  private async buildInputTensor(imageBuffer: Buffer): Promise<unknown> {
-    if (!this.ort) throw new Error("ONNX runtime not loaded");
+  get canClassify(): boolean {
+    return this.isAvailable && this.hasTextInputs && this.categoryTokens.length === CATEGORIES.length;
+  }
 
+  // ─── Image preprocessing (CLIP standard: resize 224, normalize) ────────────
+  private async _preprocessImage(imageBuffer: Buffer): Promise<Float32Array> {
     const raw = await sharp(imageBuffer)
       .resize(IMG_SIZE, IMG_SIZE, { fit: "cover", position: "center" })
       .removeAlpha()
@@ -189,59 +271,25 @@ class ClipService {
     const float32 = new Float32Array(3 * IMG_SIZE * IMG_SIZE);
     const plane = IMG_SIZE * IMG_SIZE;
     for (let i = 0; i < plane; i++) {
-      float32[i] = (raw[i * 3]! / 255 - CLIP_MEAN[0]) / CLIP_STD[0];
-      float32[plane + i] = (raw[i * 3 + 1]! / 255 - CLIP_MEAN[1]) / CLIP_STD[1];
-      float32[2 * plane + i] = (raw[i * 3 + 2]! / 255 - CLIP_MEAN[2]) / CLIP_STD[2];
+      float32[i] = (raw[i * 3]! / 255 - CLIP_MEAN[0]) / CLIP_STD[0];           // R
+      float32[plane + i] = (raw[i * 3 + 1]! / 255 - CLIP_MEAN[1]) / CLIP_STD[1]; // G
+      float32[2 * plane + i] = (raw[i * 3 + 2]! / 255 - CLIP_MEAN[2]) / CLIP_STD[2]; // B
     }
-
-    return new this.ort.Tensor("float32", float32, [1, 3, IMG_SIZE, IMG_SIZE]);
+    return float32;
   }
 
-  async getEmbedding(imageBuffer: Buffer): Promise<Float32Array> {
-    if (!this.session || !this.ort) {
-      throw new Error("CLIP model not initialized");
-    }
-
-    const inputName = process.env["CLIP_MODEL_INPUT_NAME"] ?? "pixel_values";
-    const outputName = process.env["CLIP_MODEL_OUTPUT_NAME"] ?? "image_embeds";
-
-    const tensor = await this.buildInputTensor(imageBuffer);
-    const outputs = await this.session.run({ [inputName]: tensor });
-
-    const embeds = outputs[outputName];
-    if (!embeds) {
-      const available = Object.keys(outputs).join(", ");
-      throw new Error(
-        `ONNX output '${outputName}' not found. Available outputs: ${available}`,
-      );
-    }
-
-    logger.debug(
-      { dims: embeds.data.length },
-      "[CLIP] Raw embedding extracted",
+  /**
+   * Build classification result from raw logits_per_image output [1, N].
+   * Uses the model's built-in temperature scaling (more accurate than manual cosine).
+   */
+  private _buildClassification(logitsData: Float32Array): ClassificationResult {
+    // logitsData is shape [1, N] — first row is our image's scores vs each category
+    const scores = softmax(Array.from(logitsData));
+    const indexed = CATEGORIES.map((cat, i) => ({ cat, score: scores[i]! })).sort(
+      (a, b) => b.score - a.score,
     );
-    return l2Normalize(embeds.data);
-  }
 
-  async classify(
-    embedding: Float32Array,
-  ): Promise<ClassificationResult | null> {
-    if (!this.categoryEmbeddings || this.categoryEmbeddings.size === 0) {
-      return null;
-    }
-
-    const rawScores = CATEGORIES.map((cat) => {
-      const catEmb = this.categoryEmbeddings!.get(cat);
-      return catEmb ? dotProduct(embedding, catEmb) : 0;
-    });
-
-    const softScores = softmax(rawScores);
-    const indexed = CATEGORIES.map((cat, i) => ({
-      cat,
-      score: softScores[i]!,
-    })).sort((a, b) => b.score - a.score);
-
-    return {
+    const result: ClassificationResult = {
       topCategory: indexed[0]!.cat,
       topScore: indexed[0]!.score,
       secondScore: indexed[1]?.score ?? 0,
@@ -249,8 +297,107 @@ class ClipService {
         indexed.map(({ cat, score }) => [cat, score]),
       ) as Record<Category, number>,
     };
+
+    logger.info(
+      `[CLIP] topCategory: ${result.topCategory}, topScore: ${result.topScore.toFixed(2)}, secondScore: ${result.secondScore.toFixed(2)}`,
+    );
+
+    return result;
+  }
+
+  /**
+   * Run CLIP inference: image + all N category texts in a single forward pass.
+   * Returns image_embeds (512-dim, L2 normalized) and classification result.
+   *
+   * Strategy: pass pixel_values[1,3,224,224] and input_ids[N,77] together.
+   * The model produces logits_per_image[1,N] — the correct CLIP similarity
+   * with temperature scaling already applied.
+   */
+  async getClassification(imageBuffer: Buffer): Promise<{
+    embedding: Float32Array;
+    classification: ClassificationResult | null;
+  }> {
+    if (!this.session || !this.ort) {
+      throw new Error("CLIP model not initialized");
+    }
+
+    const pixelData = await this._preprocessImage(imageBuffer);
+    const feeds: Record<string, unknown> = {
+      pixel_values: new this.ort.Tensor("float32", pixelData, [1, 3, IMG_SIZE, IMG_SIZE]),
+    };
+
+    if (this.canClassify) {
+      // Stack all N category token sequences into batch inputs [N, 77]
+      const N = CATEGORIES.length;
+      const allInputIds = new BigInt64Array(N * MAX_SEQ_LEN);
+      const allAttentionMasks = new BigInt64Array(N * MAX_SEQ_LEN);
+      for (let i = 0; i < N; i++) {
+        allInputIds.set(this.categoryTokens[i]!.inputIds, i * MAX_SEQ_LEN);
+        allAttentionMasks.set(this.categoryTokens[i]!.attentionMask, i * MAX_SEQ_LEN);
+      }
+      feeds["input_ids"] = new this.ort.Tensor("int64", allInputIds, [N, MAX_SEQ_LEN]);
+      feeds["attention_mask"] = new this.ort.Tensor("int64", allAttentionMasks, [N, MAX_SEQ_LEN]);
+    } else if (this.hasTextInputs) {
+      // Combined model but no category tokens — provide minimal dummy text
+      const inputIds = new BigInt64Array(MAX_SEQ_LEN).fill(0n);
+      const attentionMask = new BigInt64Array(MAX_SEQ_LEN).fill(0n);
+      inputIds[0] = BigInt(SOT_ID);
+      inputIds[1] = BigInt(EOT_ID);
+      attentionMask[0] = 1n;
+      attentionMask[1] = 1n;
+      feeds["input_ids"] = new this.ort.Tensor("int64", inputIds, [1, MAX_SEQ_LEN]);
+      feeds["attention_mask"] = new this.ort.Tensor("int64", attentionMask, [1, MAX_SEQ_LEN]);
+    }
+
+    const outputs = await this.session.run(feeds);
+
+    // Extract image embedding
+    const imageEmbedsKey = this.hasImageEmbeds
+      ? "image_embeds"
+      : this.session.outputNames[0]!;
+    const imageEmbedsOutput = outputs[imageEmbedsKey];
+    if (!imageEmbedsOutput) {
+      throw new Error(
+        `CLIP output '${imageEmbedsKey}' missing. Available: ${Object.keys(outputs).join(", ")}`,
+      );
+    }
+    const embedding = l2Normalize(new Float32Array(imageEmbedsOutput.data));
+    logger.debug({ dims: embedding.length }, "[CLIP] Image embedding extracted");
+
+    // Extract classification from logits_per_image
+    let classification: ClassificationResult | null = null;
+    if (this.canClassify && this.hasLogitsPerImage) {
+      const logitsOutput = outputs["logits_per_image"];
+      if (logitsOutput) {
+        classification = this._buildClassification(logitsOutput.data);
+      }
+    }
+
+    return { embedding, classification };
+  }
+
+  /**
+   * Kept for backward compatibility with queue.ts.
+   * Returns only the image embedding (classification is dropped).
+   */
+  async getEmbedding(imageBuffer: Buffer): Promise<Float32Array> {
+    const { embedding } = await this.getClassification(imageBuffer);
+    return embedding;
+  }
+
+  /**
+   * Kept for backward compatibility with queue.ts.
+   * The embedding argument is ignored; classification is now done during getClassification().
+   * Always returns null (queue.ts should call getClassification instead).
+   */
+  async classify(_embedding: Float32Array): Promise<ClassificationResult | null> {
+    return null;
   }
 }
+
+const MAX_SEQ_LEN = 77;
+const SOT_ID = 49406;
+const EOT_ID = 49407;
 
 // ─── Smart Routing Logic ───────────────────────────────────────────────────────
 export function evaluateGeminiRouting(
@@ -260,38 +407,59 @@ export function evaluateGeminiRouting(
   if (skipGemini) {
     return { shouldCall: false, reason: "skip_gemini_flag" };
   }
+
+  // No CLIP result → always call Gemini
   if (!classification) {
-    return { shouldCall: true, reason: "no_clip_classification" };
-  }
-
-  // Condition 1: Low confidence
-  if (classification.topScore < CONFIDENCE_THRESHOLD) {
     return {
       shouldCall: true,
-      reason: `low_confidence(top=${classification.topScore.toFixed(3)}<${CONFIDENCE_THRESHOLD})`,
+      reason: "no_clip_classification — CLIP unavailable or no text embeddings",
     };
   }
 
-  // Condition 2: Ambiguous top-1 vs top-2
-  const gap = classification.topScore - classification.secondScore;
+  const { topCategory, topScore, secondScore } = classification;
+  const gap = topScore - secondScore;
+
+  // Condition A: Low confidence (topScore < 0.7)
+  if (topScore < CONFIDENCE_THRESHOLD) {
+    logger.info(
+      `[ROUTING] 조건 A 충족 (신뢰도 ${topScore.toFixed(2)}) → Gemini 호출`,
+    );
+    return {
+      shouldCall: true,
+      reason: `condition_A_low_confidence(top=${topScore.toFixed(3)}<${CONFIDENCE_THRESHOLD})`,
+    };
+  }
+
+  // Condition B: Ambiguous top-1 vs top-2 (gap < 0.15)
   if (gap < AMBIGUITY_GAP) {
+    logger.info(
+      `[ROUTING] 조건 B 충족 (간격 ${gap.toFixed(2)}) → Gemini 호출`,
+    );
     return {
       shouldCall: true,
-      reason: `ambiguous(gap=${gap.toFixed(3)}<${AMBIGUITY_GAP})`,
+      reason: `condition_B_ambiguous(gap=${gap.toFixed(3)}<${AMBIGUITY_GAP})`,
     };
   }
 
-  // Condition 3: Document/text/screenshot category
-  if (DOCUMENT_CATEGORIES.has(classification.topCategory)) {
+  // Condition C: Document / screen capture category (needs OCR)
+  if (DOCUMENT_CATEGORIES.has(topCategory)) {
+    logger.info(
+      `[ROUTING] 조건 C 충족 (카테고리=${topCategory}, OCR 필요) → Gemini 호출`,
+    );
     return {
       shouldCall: true,
-      reason: `document_category(${classification.topCategory})`,
+      reason: `condition_C_document_category(${topCategory})`,
     };
   }
 
+  // All conditions clear → skip Gemini
+  logger.info(
+    `[ROUTING] 조건 불충족 → Gemini 스킵, CLIP 결과만 저장` +
+      ` (cat=${topCategory}, score=${topScore.toFixed(2)}, gap=${gap.toFixed(2)})`,
+  );
   return {
     shouldCall: false,
-    reason: `confident(top=${classification.topScore.toFixed(3)},cat=${classification.topCategory})`,
+    reason: `all_clear(top=${topScore.toFixed(3)},cat=${topCategory},gap=${gap.toFixed(3)})`,
   };
 }
 
@@ -301,20 +469,53 @@ const ANALYSIS_PROMPT = `이 사진을 분석하고 아래 JSON 형식으로만 
 {
   "description": "사진에 대한 2~3문장 한국어 설명",
   "tags": ["핵심태그1", "핵심태그2", "핵심태그3"],
-  "category": "음식|풍경|문서|사람|동물|사물|기타 중 정확히 하나",
+  "category": "음식|풍경|문서|사람|동물|사물|화면캡처|기타 중 정확히 하나",
   "text_in_image": "사진 속 텍스트 전문 (텍스트가 없으면 null)",
   "language_detected": "한국어|영어|null 중 하나"
 }`;
 
+// Prefer Replit AI integration (no quota limits), fall back to user's own key
+const GEMINI_INTEGRATION_BASE_URL = process.env["AI_INTEGRATIONS_GEMINI_BASE_URL"];
+const GEMINI_INTEGRATION_API_KEY = process.env["AI_INTEGRATIONS_GEMINI_API_KEY"];
+const GEMINI_DIRECT_API_KEY = process.env["GEMINI_API_KEY"];
+const GEMINI_USE_INTEGRATION = !!(GEMINI_INTEGRATION_BASE_URL && GEMINI_INTEGRATION_API_KEY);
+
+// gemini-2.5-flash is available on Replit integration; gemini-2.0-flash for direct key
+const GEMINI_MODEL =
+  process.env["GEMINI_MODEL"] ??
+  (GEMINI_USE_INTEGRATION ? "gemini-2.5-flash" : "gemini-2.0-flash");
+
 class GeminiService {
+  private _client: GoogleGenAI | null = null;
+
+  private get client(): GoogleGenAI {
+    if (!this._client) {
+      if (GEMINI_USE_INTEGRATION) {
+        this._client = new GoogleGenAI({
+          apiKey: GEMINI_INTEGRATION_API_KEY!,
+          httpOptions: { apiVersion: "", baseUrl: GEMINI_INTEGRATION_BASE_URL! },
+        });
+        logger.info({ model: GEMINI_MODEL }, "[Gemini] Client initialized with Replit AI integration");
+      } else if (GEMINI_DIRECT_API_KEY) {
+        this._client = new GoogleGenAI({ apiKey: GEMINI_DIRECT_API_KEY });
+        logger.info({ model: GEMINI_MODEL }, "[Gemini] Client initialized with GEMINI_API_KEY");
+      } else {
+        throw new Error(
+          "[Gemini] No API key available. Set AI_INTEGRATIONS_GEMINI_BASE_URL+API_KEY or GEMINI_API_KEY.",
+        );
+      }
+    }
+    return this._client;
+  }
+
   async analyzeImage(
     imageBuffer: Buffer,
     mimeType = "image/jpeg",
   ): Promise<GeminiAnalysisResult> {
-    logger.info("[Gemini] Calling gemini-2.5-flash via Replit AI integration");
+    logger.info({ model: GEMINI_MODEL }, "[Gemini] 분석 시작");
 
-    const response = await ai.models.generateContent({
-      model: "gemini-2.5-flash",
+    const response = await this.client.models.generateContent({
+      model: GEMINI_MODEL,
       contents: [
         {
           role: "user",
@@ -343,16 +544,27 @@ class GeminiService {
       throw new Error("Gemini returned an empty response");
     }
 
+    // Strip markdown code fences if present
+    const cleaned = text
+      .replace(/^```(?:json)?\s*/i, "")
+      .replace(/\s*```$/i, "")
+      .trim();
+
     let parsed: unknown;
     try {
-      parsed = JSON.parse(text);
+      parsed = JSON.parse(cleaned);
     } catch {
       throw new Error(
-        `Gemini returned non-JSON response: ${text.slice(0, 300)}`,
+        `Gemini returned non-JSON response: ${cleaned.slice(0, 300)}`,
       );
     }
 
-    return this.validate(parsed);
+    const result = this.validate(parsed);
+    logger.info(
+      { category: result.category, tags: result.tags },
+      "[Gemini] 분석 완료",
+    );
+    return result;
   }
 
   private validate(raw: unknown): GeminiAnalysisResult {
@@ -363,7 +575,9 @@ class GeminiService {
     return {
       description: typeof r["description"] === "string" ? r["description"] : "",
       tags: Array.isArray(r["tags"])
-        ? (r["tags"] as unknown[]).filter((t): t is string => typeof t === "string")
+        ? (r["tags"] as unknown[]).filter(
+            (t): t is string => typeof t === "string",
+          )
         : [],
       category: typeof r["category"] === "string" ? r["category"] : "기타",
       text_in_image:
