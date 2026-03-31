@@ -69,6 +69,7 @@ router.post(
           FROM photos
           WHERE user_id = $2::uuid
             AND clip_embedding IS NOT NULL
+            AND 1 - (clip_embedding <=> $1::vector) >= 0.18
           ORDER BY clip_embedding <=> $1::vector
           LIMIT $3`,
           [embeddingStr, userId, limit * 3],
@@ -187,9 +188,10 @@ router.post(
       }
     }
 
-    // Sort by similarity desc, take top N
+    // Sort by similarity desc, apply minimum threshold, take top N
     scored.sort((a, b) => b.similarity - a.similarity);
-    const results = scored.slice(0, limit);
+    const MIN_SCORE = queryEmbedding ? 0.22 : 0.05;
+    const results = scored.filter((p) => p.similarity >= MIN_SCORE).slice(0, limit);
 
     logger.info(
       { resultCount: results.length, intent },
