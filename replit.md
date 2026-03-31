@@ -2,16 +2,25 @@
 
 ## Overview
 
-pnpm workspace monorepo using TypeScript. Each package manages its own dependencies.
+문맥 기반 사진 검색 & 챗봇 앱 - pnpm workspace monorepo (TypeScript).
 
-## Stack
+## App Stack
+
+- **Mobile**: React Native + Expo (`artifacts/photo-search`)
+- **Backend**: Node.js + Express (`artifacts/api-server`)
+- **Main AI**: Gemini 1.5 Flash (이미지 분석, 키워드 추출)
+- **Vector Search**: CLIP (이미지 임베딩, 시맨틱 검색)
+- **Database**: PostgreSQL + pgvector + Drizzle ORM
+- **Storage**: Cloudflare R2
+- **Queue**: BullMQ (Redis 기반, 비동기 사진 분석)
+
+## Monorepo Stack
 
 - **Monorepo tool**: pnpm workspaces
 - **Node.js version**: 24
 - **Package manager**: pnpm
 - **TypeScript version**: 5.9
 - **API framework**: Express 5
-- **Database**: PostgreSQL + Drizzle ORM
 - **Validation**: Zod (`zod/v4`), `drizzle-zod`
 - **API codegen**: Orval (from OpenAPI spec)
 - **Build**: esbuild (CJS bundle)
