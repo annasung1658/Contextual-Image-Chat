@@ -1,8 +1,10 @@
 import { Image } from "expo-image";
 import { Feather } from "@expo/vector-icons";
+import * as ImagePicker from "expo-image-picker";
 import React, { useCallback, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Alert,
   Dimensions,
   FlatList,
   Keyboard,
@@ -20,8 +22,8 @@ import {
   Modal,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { useQuery } from "@tanstack/react-query";
-import { apiFetch } from "@/constants/api";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { apiFetch, API_BASE_URL, USER_ID, API_KEY } from "@/constants/api";
 
 /* ─── types ─────────────────────────────────────────── */
 interface Photo {
@@ -164,6 +166,7 @@ function PhotoTile({ photo, onPress }: { photo: Photo; onPress: () => void }) {
 /* ─── Main Screen ────────────────────────────────────── */
 export default function GalleryScreen() {
   const insets = useSafeAreaInsets();
+  const queryClient = useQueryClient();
   const inputRef = useRef<TextInput>(null);
 
   const [selectedPhoto, setSelectedPhoto] = useState<Photo | null>(null);
@@ -171,8 +174,69 @@ export default function GalleryScreen() {
   const [searchResponse, setSearchResponse] = useState<SearchResponse | null>(null);
   const [isSearching, setIsSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
+  const [isUploading, setIsUploading] = useState(false);
 
   const isSearchMode = searchResponse !== null || isSearching;
+
+  /* ── upload ── */
+  const handleUpload = useCallback(async () => {
+    const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
+    if (status !== "granted") {
+      Alert.alert("권한 필요", "사진 라이브러리 접근 권한이 필요합니다.");
+      return;
+    }
+
+    const result = await ImagePicker.launchImageLibraryAsync({
+      mediaTypes: ["images"],
+      quality: 0.85,
+      allowsMultipleSelection: false,
+    });
+
+    if (result.canceled || !result.assets?.[0]) return;
+
+    const asset = result.assets[0];
+    setIsUploading(true);
+
+    try {
+      const formData = new FormData();
+
+      if (Platform.OS === "web") {
+        const response = await fetch(asset.uri);
+        const blob = await response.blob();
+        const filename = asset.fileName ?? `photo_${Date.now()}.jpg`;
+        formData.append("photo", blob, filename);
+      } else {
+        const filename = asset.fileName ?? `photo_${Date.now()}.jpg`;
+        formData.append("photo", {
+          uri: asset.uri,
+          name: filename,
+          type: asset.mimeType ?? "image/jpeg",
+        } as unknown as Blob);
+      }
+
+      const uploadUrl = `${API_BASE_URL}/api/photos/upload`;
+      const uploadRes = await fetch(uploadUrl, {
+        method: "POST",
+        headers: {
+          "x-api-key": API_KEY,
+          "x-user-id": USER_ID,
+        },
+        body: formData,
+      });
+
+      if (!uploadRes.ok) {
+        const body = await uploadRes.text();
+        throw new Error(`업로드 실패: ${body}`);
+      }
+
+      await queryClient.invalidateQueries({ queryKey: ["photos"] });
+      Alert.alert("업로드 완료", "사진이 업로드되었습니다. AI 분석이 곧 시작됩니다.");
+    } catch (err) {
+      Alert.alert("오류", err instanceof Error ? err.message : "업로드 중 오류가 발생했습니다.");
+    } finally {
+      setIsUploading(false);
+    }
+  }, [queryClient]);
 
   /* all photos */
   const { data, isLoading, isError, refetch, isRefetching } = useQuery({
@@ -318,6 +382,20 @@ export default function GalleryScreen() {
         ListEmptyComponent={ListEmpty}
       />
 
+      {/* ── FAB upload button ── */}
+      <TouchableOpacity
+        onPress={handleUpload}
+        style={[styles.fab, { bottom: insets.bottom + SEARCH_BAR_H + 12 }]}
+        disabled={isUploading}
+        activeOpacity={0.85}
+      >
+        {isUploading ? (
+          <ActivityIndicator size="small" color="#fff" />
+        ) : (
+          <Feather name="plus" size={24} color="#fff" />
+        )}
+      </TouchableOpacity>
+
       {/* ── bottom search bar ── */}
       <View style={[styles.searchBar, { paddingBottom: insets.bottom + 8 }]}>
         <View style={styles.separator} />
@@ -433,6 +511,23 @@ const styles = StyleSheet.create({
   emptyIcon: { fontSize: 44 },
   emptyTitle: { fontSize: 17, fontWeight: "700", textAlign: "center", color: "#111827" },
   emptyDesc: { fontSize: 14, textAlign: "center", color: "#9CA3AF", lineHeight: 20 },
+
+  /* ── FAB ── */
+  fab: {
+    position: "absolute",
+    right: 20,
+    width: 52,
+    height: 52,
+    borderRadius: 26,
+    backgroundColor: "#6366f1",
+    alignItems: "center",
+    justifyContent: "center",
+    shadowColor: "#6366f1",
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.35,
+    shadowRadius: 10,
+    elevation: 8,
+  },
 
   /* ── search bar ── */
   searchBar: {
