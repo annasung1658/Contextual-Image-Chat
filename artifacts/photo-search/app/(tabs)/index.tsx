@@ -8,7 +8,6 @@ import {
   Dimensions,
   FlatList,
   Keyboard,
-  KeyboardAvoidingView,
   Platform,
   RefreshControl,
   SafeAreaView,
@@ -177,6 +176,23 @@ export default function GalleryScreen() {
   const [isUploading, setIsUploading] = useState(false);
   /* last-known-good photo list — never cleared by a failed refetch */
   const [localPhotos, setLocalPhotos] = useState<Photo[]>([]);
+  /* keyboard offset for Android — moves search bar above keyboard */
+  const [keyboardOffset, setKeyboardOffset] = useState(0);
+
+  useEffect(() => {
+    const showEvent = Platform.OS === "android" ? "keyboardDidShow" : "keyboardWillShow";
+    const hideEvent = Platform.OS === "android" ? "keyboardDidHide" : "keyboardWillHide";
+    const showSub = Keyboard.addListener(showEvent, (e) => {
+      setKeyboardOffset(e.endCoordinates.height);
+    });
+    const hideSub = Keyboard.addListener(hideEvent, () => {
+      setKeyboardOffset(0);
+    });
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+    };
+  }, []);
 
   const isSearchMode = searchResponse !== null || isSearching;
 
@@ -393,13 +409,12 @@ export default function GalleryScreen() {
     </View>
   );
 
-  const bottomPad = insets.bottom + SEARCH_BAR_H;
+  const searchBarBottom = keyboardOffset > 0 ? keyboardOffset : 0;
+  const searchBarPadBottom = keyboardOffset > 0 ? 8 : insets.bottom + 8;
+  const bottomPad = SEARCH_BAR_H + (keyboardOffset > 0 ? keyboardOffset : insets.bottom);
 
   return (
-    <KeyboardAvoidingView
-      style={styles.root}
-      behavior={Platform.OS === "ios" ? "padding" : undefined}
-    >
+    <View style={styles.root}>
       <StatusBar barStyle="dark-content" />
 
       {/* ── nav header ── */}
@@ -431,7 +446,7 @@ export default function GalleryScreen() {
       {/* ── FAB upload button ── */}
       <TouchableOpacity
         onPress={handleUpload}
-        style={[styles.fab, { bottom: insets.bottom + SEARCH_BAR_H + 12 }]}
+        style={[styles.fab, { bottom: searchBarBottom + SEARCH_BAR_H + 12 }]}
         disabled={isUploading}
         activeOpacity={0.85}
       >
@@ -442,8 +457,8 @@ export default function GalleryScreen() {
         )}
       </TouchableOpacity>
 
-      {/* ── bottom search bar ── */}
-      <View style={[styles.searchBar, { paddingBottom: insets.bottom + 8 }]}>
+      {/* ── bottom search bar — floats above keyboard ── */}
+      <View style={[styles.searchBar, { bottom: searchBarBottom, paddingBottom: searchBarPadBottom }]}>
         <View style={styles.separator} />
         <View style={styles.searchRow}>
           <Text style={styles.sparkle}>✦</Text>
@@ -480,7 +495,7 @@ export default function GalleryScreen() {
       {selectedPhoto ? (
         <PhotoDetail photo={selectedPhoto} onClose={() => setSelectedPhoto(null)} />
       ) : null}
-    </KeyboardAvoidingView>
+    </View>
   );
 }
 
@@ -577,6 +592,9 @@ const styles = StyleSheet.create({
 
   /* ── search bar ── */
   searchBar: {
+    position: "absolute",
+    left: 0,
+    right: 0,
     backgroundColor: "#FFFFFF",
   },
   separator: {
