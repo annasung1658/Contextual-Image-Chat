@@ -1,6 +1,7 @@
 import { Image } from "expo-image";
 import { Feather } from "@expo/vector-icons";
 import * as ImagePicker from "expo-image-picker";
+import * as ImageManipulator from "expo-image-manipulator";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -229,6 +230,37 @@ export default function GalleryScreen() {
   const searchResults: SearchResult[] = searchResponse?.results ?? [];
   const displayPhotos: Photo[] = isSearchMode ? searchResults : allPhotos;
 
+  /* ── compress image before upload (max 1920px wide, 72% quality) ── */
+  const compressImage = useCallback(async (
+    asset: ImagePicker.ImagePickerAsset,
+  ): Promise<{ uri: string; mimeType: string; fileName: string }> => {
+    if (Platform.OS === "web") {
+      return {
+        uri: asset.uri,
+        mimeType: asset.mimeType ?? "image/jpeg",
+        fileName: asset.fileName ?? `photo_${Date.now()}.jpg`,
+      };
+    }
+    const MAX_SIDE = 1920;
+    const { width = 0, height = 0 } = asset;
+    const needsResize = width > MAX_SIDE || height > MAX_SIDE;
+    const resize = needsResize
+      ? width >= height
+        ? [{ resize: { width: MAX_SIDE } }]
+        : [{ resize: { height: MAX_SIDE } }]
+      : [];
+    const manipResult = await ImageManipulator.manipulateAsync(
+      asset.uri,
+      resize as ImageManipulator.Action[],
+      { compress: 0.72, format: ImageManipulator.SaveFormat.JPEG },
+    );
+    return {
+      uri: manipResult.uri,
+      mimeType: "image/jpeg",
+      fileName: asset.fileName?.replace(/\.[^.]+$/, ".jpg") ?? `photo_${Date.now()}.jpg`,
+    };
+  }, []);
+
   /* ── upload ── */
   const handleUpload = useCallback(async () => {
     const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
@@ -239,7 +271,7 @@ export default function GalleryScreen() {
 
     const result = await ImagePicker.launchImageLibraryAsync({
       mediaTypes: ["images"],
-      quality: 0.85,
+      quality: 1,
       allowsMultipleSelection: true,
       selectionLimit: 20,
     });
@@ -253,19 +285,18 @@ export default function GalleryScreen() {
 
     for (const asset of assets) {
       try {
+        const compressed = await compressImage(asset);
         const formData = new FormData();
 
         if (Platform.OS === "web") {
-          const fetchRes = await fetch(asset.uri);
+          const fetchRes = await fetch(compressed.uri);
           const blob = await fetchRes.blob();
-          const filename = asset.fileName ?? `photo_${Date.now()}.jpg`;
-          formData.append("photo", blob, filename);
+          formData.append("photo", blob, compressed.fileName);
         } else {
-          const filename = asset.fileName ?? `photo_${Date.now()}.jpg`;
           formData.append("photo", {
-            uri: asset.uri,
-            name: filename,
-            type: asset.mimeType ?? "image/jpeg",
+            uri: compressed.uri,
+            name: compressed.fileName,
+            type: compressed.mimeType,
           } as unknown as Blob);
         }
 
