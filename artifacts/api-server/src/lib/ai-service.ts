@@ -496,6 +496,7 @@ export function evaluateGeminiRouting(
 }
 
 // ─── Gemini Service ───────────────────────────────────────────────────────────
+// ─── Gemini Service Configuration ──────────────────────────────────────────────
 const ANALYSIS_PROMPT = `이 사진을 분석하고 아래 JSON 형식으로만 응답하세요. JSON 외 다른 텍스트는 절대 포함하지 마세요.
 
 {
@@ -506,16 +507,19 @@ const ANALYSIS_PROMPT = `이 사진을 분석하고 아래 JSON 형식으로만 
   "language_detected": "한국어|영어|null 중 하나"
 }`;
 
-// Prefer Replit AI integration (no quota limits), fall back to user's own key
+const GEMINI_DIRECT_API_KEY = process.env["GEMINI_API_KEY"];
 const GEMINI_INTEGRATION_BASE_URL = process.env["AI_INTEGRATIONS_GEMINI_BASE_URL"];
 const GEMINI_INTEGRATION_API_KEY = process.env["AI_INTEGRATIONS_GEMINI_API_KEY"];
-const GEMINI_DIRECT_API_KEY = process.env["GEMINI_API_KEY"];
-const GEMINI_USE_INTEGRATION = !!(GEMINI_INTEGRATION_BASE_URL && GEMINI_INTEGRATION_API_KEY);
 
-// gemini-2.5-flash is available on Replit integration; gemini-2.0-flash for direct key
-const GEMINI_MODEL =
-  process.env["GEMINI_MODEL"] ??
-  (GEMINI_USE_INTEGRATION ? "gemini-2.5-flash" : "gemini-2.0-flash");
+const GEMINI_USE_INTEGRATION = !!(
+  GEMINI_INTEGRATION_BASE_URL &&
+  GEMINI_INTEGRATION_BASE_URL.trim() !== "" &&
+  GEMINI_INTEGRATION_API_KEY &&
+  GEMINI_INTEGRATION_API_KEY.trim() !== ""
+);
+
+const GEMINI_MODEL = "models/gemini-2.5-flash-lite";
+
 
 class GeminiService {
   private _client: GoogleGenAI | null = null;
@@ -527,14 +531,12 @@ class GeminiService {
           apiKey: GEMINI_INTEGRATION_API_KEY!,
           httpOptions: { apiVersion: "", baseUrl: GEMINI_INTEGRATION_BASE_URL! },
         });
-        logger.info({ model: GEMINI_MODEL }, "[Gemini] Client initialized with Replit AI integration");
+        logger.info({ model: GEMINI_MODEL }, "[Gemini] Replit 모드로 초기화");
       } else if (GEMINI_DIRECT_API_KEY) {
         this._client = new GoogleGenAI({ apiKey: GEMINI_DIRECT_API_KEY });
-        logger.info({ model: GEMINI_MODEL }, "[Gemini] Client initialized with GEMINI_API_KEY");
+        logger.info({ model: GEMINI_MODEL }, "[Gemini] 개인 API Key 모드로 초기화");
       } else {
-        throw new Error(
-          "[Gemini] No API key available. Set AI_INTEGRATIONS_GEMINI_BASE_URL+API_KEY or GEMINI_API_KEY.",
-        );
+        throw new Error("[Gemini] API Key가 없습니다. .env를 확인하세요.");
       }
     }
     return this._client;
@@ -570,13 +572,8 @@ class GeminiService {
     });
 
     const text = (response.text ?? "").trim();
-    logger.debug({ responseLen: text.length }, "[Gemini] Raw response received");
+    if (!text) throw new Error("Gemini 응답이 비어있습니다.");
 
-    if (!text) {
-      throw new Error("Gemini returned an empty response");
-    }
-
-    // Strip markdown code fences if present
     const cleaned = text
       .replace(/^```(?:json)?\s*/i, "")
       .replace(/\s*```$/i, "")
@@ -586,41 +583,34 @@ class GeminiService {
     try {
       parsed = JSON.parse(cleaned);
     } catch {
-      throw new Error(
-        `Gemini returned non-JSON response: ${cleaned.slice(0, 300)}`,
-      );
+      throw new Error(`Gemini가 JSON이 아닌 응답을 반환했습니다: ${cleaned.slice(0, 300)}`);
     }
 
     const result = this.validate(parsed);
-    logger.info(
-      { category: result.category, tags: result.tags },
-      "[Gemini] 분석 완료",
-    );
+    logger.info({ category: result.category, tags: result.tags }, "[Gemini] 분석 완료");
     return result;
   }
 
   private validate(raw: unknown): GeminiAnalysisResult {
     if (typeof raw !== "object" || raw === null) {
-      throw new Error("Gemini result is not an object");
+      throw new Error("Gemini 결과가 객체가 아닙니다.");
     }
     const r = raw as Record<string, unknown>;
     return {
       description: typeof r["description"] === "string" ? r["description"] : "",
       tags: Array.isArray(r["tags"])
-        ? (r["tags"] as unknown[]).filter(
-            (t): t is string => typeof t === "string",
-          )
+        ? (r["tags"] as unknown[]).filter((t): t is string => typeof t === "string")
         : [],
       category: typeof r["category"] === "string" ? r["category"] : "기타",
-      text_in_image:
-        typeof r["text_in_image"] === "string" ? r["text_in_image"] : null,
-      language_detected:
-        typeof r["language_detected"] === "string"
-          ? r["language_detected"]
-          : null,
+      text_in_image: typeof r["text_in_image"] === "string" ? r["text_in_image"] : null,
+      language_detected: typeof r["language_detected"] === "string" ? r["language_detected"] : null,
     };
   }
 }
+  
+
+
+
 
 // ─── Search Intent ────────────────────────────────────────────────────────────
 export interface SearchIntent {
@@ -656,9 +646,7 @@ export const geminiService = new GeminiService();
 
 export async function parseSearchIntent(query: string): Promise<SearchIntent> {
   const client = (geminiService as unknown as { client: GoogleGenAI }).client;
-  const model =
-    process.env["GEMINI_MODEL"] ??
-    (GEMINI_USE_INTEGRATION ? "gemini-2.5-flash" : "gemini-2.0-flash");
+  const model = "models/gemini-2.5-flash-lite";
 
   const response = await client.models.generateContent({
     model,
