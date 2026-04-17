@@ -1,20 +1,24 @@
 import pandas as pd
 import psycopg2
 import json
-import torch
 import os
-from transformers import PreTrainedTokenizerFast, BartForConditionalGeneration
 
+USE_SUMMARY = False
+
+if USE_SUMMARY:
+    import torch
+    from transformers import PreTrainedTokenizerFast, BartForConditionalGeneration
 # 1. DB 설정
 DB_URL = os.getenv("postgresql://neondb_owner:npg_vuIAzHq2e0So@ep-bitter-heart-am4obej4-pooler.c-5.us-east-1.aws.neon.tech/neondb?sslmode=require")
 
 def upload():
     try:
-        # 모델 로드
-        print("🤖 KoBART 요약 모델을 로드 중입니다...")
-        model_name = "digit82/kobart-summarization"
-        tokenizer = PreTrainedTokenizerFast.from_pretrained(model_name)
-        model = BartForConditionalGeneration.from_pretrained(model_name)
+        # 모델 로드 (필요할 때만)
+        if USE_SUMMARY:
+            print("🤖 KoBART 요약 모델을 로드 중입니다...")
+            model_name = "digit82/kobart-summarization"
+            tokenizer = PreTrainedTokenizerFast.from_pretrained(model_name)
+            model = BartForConditionalGeneration.from_pretrained(model_name)
 
         # 엑셀 파일 읽기
         df = pd.read_excel('test.csv', engine='openpyxl')
@@ -30,8 +34,26 @@ def upload():
             file_name = row['파일명']
             origin_desc = str(row['사진 묘사']).strip()
 
-             # 핵심 수정: 요약하지 말고 원문을 그대로 사용
-            clean_summary = origin_desc
+           # 핵심: 필요할 때만 KoBART 사용
+            if USE_SUMMARY:
+                input_ids = tokenizer.encode(origin_desc, return_tensors="pt")
+                summary_ids = model.generate(
+                    input_ids,
+                    max_length=32,
+                    num_beams=4,
+                    no_repeat_ngram_size=2,
+                    repetition_penalty=2.0,
+                    eos_token_id=tokenizer.eos_token_id
+                )
+                clean_summary = tokenizer.decode(summary_ids[0], skip_special_tokens=True)
+
+                words = clean_summary.split()
+                clean_summary = " ".join(dict.fromkeys(words))
+
+                if not clean_summary.endswith("모습"):
+                    clean_summary = clean_summary.strip() + " 모습"
+            else:
+                clean_summary = origin_desc
             # ------------------------------------------
 
             analysis_result = {
