@@ -1,11 +1,12 @@
 import psycopg2
 import pandas as pd
 import json
+import os
 from sklearn.metrics import accuracy_score
 from sentence_transformers import SentenceTransformer, util
 
 # DB 주소
-DB_URL = "postgresql://postgres:postgres@localhost:5432/postgres"
+DB_URL = os.getenv("postgresql://postgres:postgres@localhost:5432/postgres")
 
 def run_evaluation():
     try:

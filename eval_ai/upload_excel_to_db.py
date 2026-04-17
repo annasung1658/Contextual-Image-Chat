@@ -2,10 +2,11 @@ import pandas as pd
 import psycopg2
 import json
 import torch
+import os
 from transformers import PreTrainedTokenizerFast, BartForConditionalGeneration
 
 # 1. DB 설정
-DB_URL = "postgresql://neondb_owner:npg_vuIAzHq2e0So@ep-bitter-heart-am4obej4-pooler.c-5.us-east-1.aws.neon.tech/neondb?sslmode=require"
+DB_URL = os.getenv("postgresql://neondb_owner:npg_vuIAzHq2e0So@ep-bitter-heart-am4obej4-pooler.c-5.us-east-1.aws.neon.tech/neondb?sslmode=require")
 
 def upload():
     try:
@@ -29,24 +30,8 @@ def upload():
             file_name = row['파일명']
             origin_desc = str(row['사진 묘사']).strip()
 
-            # --- [핵심] 로컬 AI 추론 및 반복 방지 설정 ---
-            input_ids = tokenizer.encode(origin_desc, return_tensors="pt")
-            summary_ids = model.generate(
-                input_ids, 
-                max_length=32, 
-                num_beams=4, 
-                no_repeat_ngram_size=2,  # 단어 조합 반복 차단
-                repetition_penalty=2.0,   # 반복 시 강력한 패널티
-                eos_token_id=tokenizer.eos_token_id
-            )
-            summary = tokenizer.decode(summary_ids[0], skip_special_tokens=True)
-
-            # --- [핵심] 파이썬 후처리: 중복 단어 제거 ---
-            words = summary.split()
-            clean_summary = " ".join(dict.fromkeys(words))
-
-            if not clean_summary.endswith('모습'):
-                clean_summary = clean_summary.strip() + " 모습"
+             # 핵심 수정: 요약하지 말고 원문을 그대로 사용
+            clean_summary = origin_desc
             # ------------------------------------------
 
             analysis_result = {
