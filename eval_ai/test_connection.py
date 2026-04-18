@@ -1,6 +1,6 @@
 import psycopg2
 import os
-# 사용자님의 DATABASE_URL을 그대로 넣으세요
+# 본인 DATABASE_URL을 그대로 넣으세요
 DB_URL =os.getenv("postgresql://neondb_owner:npg_vuIAzHq2e0So@ep-bitter-heart-am4obej4-pooler.c-5.us-east-1.aws.neon.tech/neondb?sslmode=require") 
 
 try:
