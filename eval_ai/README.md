@@ -4,7 +4,7 @@ eval_ai 파트 실행 가이드
 이 코드는 로컬에서 **LLM(KoBART)**을 직접 구동하므로, 파이썬이 설치된 환경에서 아래 라이브러리 설치가 필요합니다.
 
 PowerShell
-# 필수 라이브러리 설치
+필수 라이브러리 설치
 pip install pandas psycopg2-binary torch transformers openpyxl
 
 2. 가상환경 설정 및 실행 (VS Code 권장)
