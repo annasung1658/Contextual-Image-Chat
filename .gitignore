@@ -53,6 +53,5 @@ Thumbs.db
 *.onnx
 *.onnx.tmp
 
+# Secret Keys
 .env
-.env.*
-!.env.example
