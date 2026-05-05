@@ -616,6 +616,7 @@ class GeminiService {
 export interface SearchIntent {
   startDate: string | null;
   endDate: string | null;
+  location: string | null;
   keywords: string[];
   category: string | null;
   clipQuery: string | null;
@@ -627,18 +628,37 @@ const INTENT_PROMPT = `사용자의 사진 검색 질문을 분석하여 아래 
 {
   "startDate": "YYYY-MM-DD 또는 null",
   "endDate": "YYYY-MM-DD 또는 null",
+  "location": "지명 또는 null",
   "keywords": ["검색어1", "검색어2"],
   "category": "음식|풍경|문서|사람|동물|사물|화면캡처|기타 중 하나 또는 null",
-  "clipQuery": "CLIP 모델용 영어 검색 구문 (예: 'a photo of a dog playing')",
+  "clipQuery": "CLIP 모델용 영어 검색 구문",
   "searchVectorRequired": true
 }
 
 규칙:
-- 날짜 표현(작년, 이번 달, 2024년 등)이 있으면 startDate/endDate를 설정. 없으면 null.
-- keywords는 사진에서 찾아야 할 핵심 개념들 (한국어).
-- clipQuery는 CLIP 이미지-텍스트 모델용 영어 설명문 (항상 'a photo of ...' 형태, 영어만).
-- searchVectorRequired는 의미론적 검색이 필요할 때 true (거의 항상 true).
-- 오늘 날짜: ${new Date().toISOString().slice(0, 10)}`;
+- 오늘 날짜: ${new Date().toISOString().slice(0, 10)}
+- 날짜 표현(작년, 이번 달, 2~4월 등)이 있으면 startDate/endDate를 설정.
+- 장소(지명)는 location에 한국어로 설정하고 keywords에도 포함. (일반 장소명 '카페', '집' 등은 location: null).
+
+[중요 - 검색 품질 최적화]
+1. category 결정:
+   - 영수증, 필기, 책, 문제집, 공지사항 캡처 등 글자가 중심인 사진은 무조건 '문서'로 분류.
+   - 강아지, 고양이 등 생명체는 무조건 '동물'로 분류. (문서와 절대 혼동 금지)
+   - 만약 질문이 "강아지 사진"이면 category는 반드시 "동물"이어야 함.
+
+2. clipQuery 생성:
+   - 'a photo of ...' 형식을 유지하되, 대상의 '시각적 특징'을 포함할 것.
+   - 동물 검색 시: "a photo of a [동물종류] with fur and features of a living creature" (영수증과의 혼동 방지)
+   - 문서 검색 시: "a photo of a document, receipt, or text-heavy paper"
+
+3. keywords 확장:
+   - 사용자가 입력한 단어 외에 시스템이 필터링에 활용할 수 있는 상위 개념을 1개 이상 추가.
+   - 예: "강아지" -> ["강아지", "반려동물", "강아지 사진"]
+   - 예: "영수증" -> ["영수증", "결제 내역", "문서"]
+
+4. 복합 질문 처리:
+   - '장소'와 '인물'이 같이 나오면 장소의 특징(테이블, 인테리어 등)을 clipQuery에 우선 반영.
+`;
 
 // ─── Exports ──────────────────────────────────────────────────────────────────
 export const clipService = ClipService.getInstance();
@@ -658,11 +678,12 @@ export async function parseSearchIntent(query: string): Promise<SearchIntent> {
   const parsed = JSON.parse(text) as Partial<SearchIntent>;
 
   return {
-    startDate: typeof parsed.startDate === "string" && parsed.startDate !== "null" ? parsed.startDate : null,
-    endDate: typeof parsed.endDate === "string" && parsed.endDate !== "null" ? parsed.endDate : null,
-    keywords: Array.isArray(parsed.keywords) ? (parsed.keywords as unknown[]).filter((k): k is string => typeof k === "string") : [],
-    category: typeof parsed.category === "string" && parsed.category !== "null" ? parsed.category : null,
-    clipQuery: typeof (parsed as Partial<SearchIntent>).clipQuery === "string" ? (parsed as Partial<SearchIntent>).clipQuery! : null,
-    searchVectorRequired: parsed.searchVectorRequired !== false,
+  startDate: typeof parsed.startDate === "string" && parsed.startDate !== "null" ? parsed.startDate : null,
+  endDate: typeof parsed.endDate === "string" && parsed.endDate !== "null" ? parsed.endDate : null,
+  location: typeof parsed.location === "string" && parsed.location !== "null" ? parsed.location : null,  // 추가
+  keywords: Array.isArray(parsed.keywords) ? (parsed.keywords as unknown[]).filter((k): k is string => typeof k === "string") : [],
+  category: typeof parsed.category === "string" && parsed.category !== "null" ? parsed.category : null,
+  clipQuery: typeof (parsed as Partial<SearchIntent>).clipQuery === "string" ? (parsed as Partial<SearchIntent>).clipQuery! : null,
+  searchVectorRequired: parsed.searchVectorRequired !== false,
   };
 }

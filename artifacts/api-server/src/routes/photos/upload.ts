@@ -20,6 +20,7 @@ const ALLOWED_MIME_TYPES = new Set([
   "image/tiff",
 ]);
 
+
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
@@ -73,6 +74,8 @@ router.post(
 
     const exif = await extractExif(file.buffer);
 
+    const locationName = exif.locationName ?? null;
+
     let photo;
     let queueRecord;
     try {
@@ -88,6 +91,7 @@ router.post(
           takenAtSource: exif.takenAtSource,
           latitude: exif.latitude ?? undefined,
           longitude: exif.longitude ?? undefined,
+          locationName: locationName ?? undefined,  // 추가
           fileName: file.originalname,
           fileSizeBytes: file.size,
           mimeType: file.mimetype,

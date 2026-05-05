@@ -4,11 +4,39 @@ import { logger } from "./logger";
 const require = createRequire(import.meta.url);
 const exifr = require("exifr");
 
+async function reverseGeocode(lat: number, lng: number): Promise<string | null> {
+  try {
+    const res = await fetch(
+      `https://nominatim.openstreetmap.org/reverse?lat=${lat}&lon=${lng}&format=json&accept-language=ko`,
+      { headers: { "User-Agent": "MemorApp/1.0" } }
+    );
+    const data = await res.json() as {
+      address?: {
+        neighbourhood?: string;
+        suburb?: string;
+        quarter?: string;
+        city?: string;
+        town?: string;
+        county?: string;
+      };
+    };
+    const addr = data.address ?? {};
+    const parts = [
+      addr.neighbourhood ?? addr.suburb ?? addr.quarter,
+      addr.city ?? addr.town ?? addr.county,
+    ].filter(Boolean);
+    return parts.join(", ") || null;
+  } catch {
+    return null;
+  }
+}
+
 export interface ExtractedExif {
   takenAt: Date | null;
   takenAtSource: "exif" | "upload_time";
   latitude: number | null;
   longitude: number | null;
+  locationName: string | null;
   raw: Record<string, unknown>;
 }
 
@@ -33,6 +61,9 @@ export async function extractExif(buffer: Buffer): Promise<ExtractedExif> {
 
     const takenAt = extractDate(parsed);
     const { latitude, longitude } = extractGps(parsed);
+    const locationName = (latitude && longitude)
+  ? await reverseGeocode(latitude, longitude)
+  : null;
 
     const raw: Record<string, unknown> = {
       ...(parsed["Make"] != null && { camera_make: parsed["Make"] }),
@@ -57,6 +88,7 @@ export async function extractExif(buffer: Buffer): Promise<ExtractedExif> {
       takenAtSource: takenAt ? "exif" : "upload_time",
       latitude,
       longitude,
+      locationName,
       raw,
     };
   } catch (err) {
@@ -107,6 +139,7 @@ function emptyExif(): ExtractedExif {
     takenAtSource: "upload_time",
     latitude: null,
     longitude: null,
+    locationName: null,
     raw: {},
   };
 }
