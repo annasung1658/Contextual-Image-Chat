@@ -28,12 +28,14 @@ config.server.enhanceMiddleware = (metroMiddleware) => {
       const targetPath = req.url.replace(/^\/api-proxy/, "");
 
       const options = {
-        hostname: "localhost",
+        // ⭐ 수정: 환경변수에 API_HOST가 있으면 그걸 쓰고, 없으면 localhost를 씁니다.
+        hostname: process.env.API_HOST || "localhost", 
         port: API_SERVER_PORT,
         path: targetPath,
         method: req.method,
         headers: Object.assign({}, req.headers, {
-          host: `localhost:${API_SERVER_PORT}`,
+          // ⭐ 수정: 여기 호스트도 변수 처리해줍니다.
+          host: `${process.env.API_HOST || "localhost"}:${API_SERVER_PORT}`,
         }),
       };
 

@@ -11,6 +11,8 @@ export const usersTable = pgTable("users", {
   displayName: text("display_name"),
   avatarUrl: text("avatar_url"),
 
+  passwordHash: text("password_hash").notNull(),
+
   timelinePeriods: jsonb("timeline_periods")
     .notNull()
     .default(sql`'[]'::jsonb`),

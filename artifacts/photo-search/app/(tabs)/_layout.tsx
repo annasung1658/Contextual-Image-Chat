@@ -1,16 +1,13 @@
-import { Tabs } from "expo-router";
 import React from "react";
+import { Stack } from "expo-router";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
-export default function TabLayout() {
+const queryClient = new QueryClient();
+
+export default function RootLayout() {
   return (
-    <Tabs
-      screenOptions={{
-        headerShown: false,
-        tabBarStyle: { display: "none" },
-      }}
-    >
-      <Tabs.Screen name="index" />
-      <Tabs.Screen name="search" />
-    </Tabs>
+    <QueryClientProvider client={queryClient}>
+      <Stack screenOptions={{ headerShown: false }} />
+    </QueryClientProvider>
   );
 }

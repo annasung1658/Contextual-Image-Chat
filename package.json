@@ -10,7 +10,12 @@
   },
   "private": true,
   "devDependencies": {
-    "typescript": "~5.9.2",
-    "prettier": "^3.8.1"
+    "@esbuild/win32-x64": "^0.27.3",
+    "prettier": "^3.8.1",
+    "typescript": "~5.9.2"
+  },
+  "dependencies": {
+    "drizzle-kit": "^0.31.9",
+    "drizzle-orm": "catalog:"
   }
 }
