@@ -351,67 +351,46 @@ export default function GalleryScreen() {
     }
   }, [compressImage, queryClient]);
 
+  
   /* ── chat ── */
   const handleSend = useCallback(async () => {
     const text = input.trim();
     if (!text || chatLoading) return;
 
     Keyboard.dismiss();
+    setChatLoading(true);
     setChatError(null);
 
-    const userMessage: ChatMessage = {
-      role: "user",
-      content: text,
-    };
-
+    const userMessage: ChatMessage = { role: "user", content: text };
     const nextMessages = [...messages, userMessage];
     setMessages(nextMessages);
     setInput("");
-    setChatLoading(true);
 
     try {
       const response = await fetch(`${API_BASE_URL}/api/chat`, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-api-key": API_KEY,
-          "x-user-id": USER_ID,
-        },
-        body: JSON.stringify({
-          message: text,
-          history: messages,
-        }),
+        headers: { "Content-Type": "application/json", "x-api-key": API_KEY, "x-user-id": USER_ID },
+        body: JSON.stringify({ message: text, history: messages }),
       });
 
       const data: ChatResponse = await response.json();
+      console.log("[Chat] 서버 응답 원본:", data); // F12 콘솔에서 서버가 보낸 값을 꼭 확인하세요!
 
-      if (!response.ok) {
-        throw new Error(data?.error || "챗봇 요청 실패");
-      }
+      // 1. 챗봇 답변은 무조건 화면에 표시
+      const botReply = data.reply || "관련 사진을 찾지 못했어요.";
+      setMessages((prev) => [...prev, { role: "model", content: botReply }]);
 
-      setMessages([
-        ...nextMessages,
-        {
-          role: "model",
-          content: data.reply ?? "응답이 없습니다.",
-        },
-      ]);
-
-      if (data.mode === "search" && Array.isArray(data.results)) {
-        setLocalPhotos(data.results);
+      // 2. 검색 결과 처리 (조건 완화)
+      if (data.results && Array.isArray(data.results) && data.results.length > 0) {
+        setLocalPhotos([...data.results]);
         setIsFiltered(true);
+      } else if (text.includes("찾아") || text.includes("검색")) {
+        // 검색을 시도했는데 결과가 0장인 경우
+        Alert.alert("검색 결과 0장", `'${text}'에 대한 결과가 없습니다. 점수 기준을 확인하세요.`);
       }
     } catch (err) {
-      const message =
-        err instanceof Error ? err.message : "챗봇 호출 중 오류가 발생했습니다.";
-      setChatError(message);
-      setMessages([
-        ...nextMessages,
-        {
-          role: "model",
-          content: "오류가 발생했습니다.",
-        },
-      ]);
+      setChatError("서버 응답 오류");
+      setMessages((prev) => [...prev, { role: "model", content: "서버와 통신할 수 없습니다." }]);
     } finally {
       setChatLoading(false);
     }

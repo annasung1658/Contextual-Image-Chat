@@ -1,6 +1,10 @@
+import { fileURLToPath } from 'url';
 import dotenv from "dotenv";
 import path from "path";
 import fs from "fs";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 // 1. 현재 파일 기준 상위 상위...로 올라가며 .env 위치 계산
 const envPath = path.resolve(__dirname, "../../../.env"); 

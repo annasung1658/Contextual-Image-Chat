@@ -19,7 +19,7 @@ config.resolver.blockList = [
   /node_modules\/.pnpm\/@aws-sdk[^/]*\/[^/]*_tmp_[^/]*/,
 ];
 
-const API_SERVER_PORT = 12345;
+const API_SERVER_PORT = 8080;
 
 config.server = config.server || {};
 config.server.enhanceMiddleware = (metroMiddleware) => {
