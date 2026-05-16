@@ -1,0 +1,46 @@
+services:
+  redis:
+    image: redis/redis-stack-server:latest # BullMQ 분석용
+    ports:
+      - "26379:6379"
+
+  api-server:
+    build: .
+    working_dir: /app/artifacts/api-server
+    command: pnpm run dev
+    ports:
+      - "12345:12345"
+    env_file:
+      - .env
+    depends_on:
+      - redis
+    volumes:
+      - .:/app
+      - /app/node_modules
+      - /app/artifacts/api-server/node_modules
+      # ⭐ 추가: 공유 라이브러리(lib)의 의존성도 도커 내부 것을 사용하도록 보호
+      - /app/lib/db/node_modules
+      - /app/lib/api-zod/node_modules
+      - /app/lib/api-spec/node_modules
+
+    environment:
+      - WORKER_CONCURRENCY=${WORKER_CONCURRENCY}
+      - API_SECRET_KEY=${API_SECRET_KEY}
+      - R2_ACCOUNT_ID=${R2_ACCOUNT_ID}
+      - R2_PUBLIC_URL=${R2_PUBLIC_URL}
+      - NODE_ENV=development
+      - PORT=12345
+      - API_HOST=api-server  # 도커가 이 이름을 보고 옆집으로 배달해줍니다.
+      # ⭐ .env 파일의 변수명과 일치시켰습니다.
+      - DATABASE_URL=${DATABASE_URL} 
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - AI_INTEGRATIONS_GEMINI_BASE_URL=   # ← 추가
+      - AI_INTEGRATIONS_GEMINI_API_KEY=    # ← 추가
+
+      # ⭐ 도커 내부망에서는 'redis'라는 이름으로 서로를 찾습니다.
+      - REDIS_URL=redis://redis:6379 
+      # 나머지 필요한 변수들도 추가 (필요시)
+      - SESSION_SECRET=${SESSION_SECRET}
+      - R2_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID}
+      - R2_SECRET_ACCESS_KEY=${R2_SECRET_ACCESS_KEY}
+      - R2_BUCKET_NAME=${R2_BUCKET_NAME}

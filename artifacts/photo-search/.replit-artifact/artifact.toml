@@ -1,0 +1,27 @@
+kind = "mobile"
+previewPath = "/"
+title = "사진 검색 & 챗봇"
+version = "1.0.0"
+id = "artifacts/photo-search"
+router = "expo-domain"
+
+[[integratedSkills]]
+name = "expo"
+version = "1.0.0"
+
+[[services]]
+ensurePreviewReachable = "/status"
+name = "expo"
+paths = [ "/" ]
+localPort = 22441
+
+[services.development]
+run = "pnpm --filter @workspace/photo-search run dev"
+
+[services.production]
+build = [ "pnpm", "--filter", "@workspace/photo-search", "run", "build" ]
+run = [ "pnpm", "--filter", "@workspace/photo-search", "run", "serve" ]
+
+[services.env]
+PORT = "22441"
+BASE_PATH = "/"
