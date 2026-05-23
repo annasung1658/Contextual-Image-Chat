@@ -593,4 +593,155 @@ router.post(
     });
   },
 );
+// ── PATCH /api/folders/:folderId — Rename folder ─────────────────────────────
+router.patch(
+  "/folders/:folderId",
+  requireApiKey,
+  async (req, res): Promise<void> => {
+    const rawUserId = req.headers["x-user-id"];
+    const userId = Array.isArray(rawUserId) ? rawUserId[0] : rawUserId;
+
+    if (!userId) {
+      res.status(400).json({ error: "Missing x-user-id header" });
+      return;
+    }
+
+    const folderId = Array.isArray(req.params.folderId)
+      ? req.params.folderId[0]
+      : req.params.folderId;
+
+    if (!folderId) {
+      res.status(400).json({ error: "Missing folderId" });
+      return;
+    }
+
+    const { name } = req.body as { name?: string };
+    const folderName = name?.trim();
+
+    if (!folderName) {
+      res.status(400).json({ error: "Folder name is required" });
+      return;
+    }
+
+    const [updatedFolder] = await db
+      .update(foldersTable)
+      .set({
+        name: folderName,
+        updatedAt: new Date(),
+      })
+      .where(and(eq(foldersTable.id, folderId), eq(foldersTable.userId, userId)))
+      .returning({
+        id: foldersTable.id,
+        name: foldersTable.name,
+        createdAt: foldersTable.createdAt,
+      });
+
+    if (!updatedFolder) {
+      res.status(404).json({ error: "Folder not found" });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      folder: updatedFolder,
+    });
+  },
+);
+// ── DELETE /api/folders/:folderId — Delete folder ────────────────────────────
+router.delete(
+  "/folders/:folderId",
+  requireApiKey,
+  async (req, res): Promise<void> => {
+    const rawUserId = req.headers["x-user-id"];
+    const userId = Array.isArray(rawUserId) ? rawUserId[0] : rawUserId;
+
+    if (!userId) {
+      res.status(400).json({ error: "Missing x-user-id header" });
+      return;
+    }
+
+    const folderId = Array.isArray(req.params.folderId)
+      ? req.params.folderId[0]
+      : req.params.folderId;
+
+    if (!folderId) {
+      res.status(400).json({ error: "Missing folderId" });
+      return;
+    }
+
+    const [deletedFolder] = await db
+      .delete(foldersTable)
+      .where(and(eq(foldersTable.id, folderId), eq(foldersTable.userId, userId)))
+      .returning({
+        id: foldersTable.id,
+      });
+
+    if (!deletedFolder) {
+      res.status(404).json({ error: "Folder not found" });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      folderId: deletedFolder.id,
+    });
+  },
+);
+// ── DELETE /api/folders/:folderId/photos — Remove photos from folder ─────────
+router.delete(
+  "/folders/:folderId/photos",
+  requireApiKey,
+  async (req, res): Promise<void> => {
+    const rawUserId = req.headers["x-user-id"];
+    const userId = Array.isArray(rawUserId) ? rawUserId[0] : rawUserId;
+
+    if (!userId) {
+      res.status(400).json({ error: "Missing x-user-id header" });
+      return;
+    }
+
+    const folderId = Array.isArray(req.params.folderId)
+      ? req.params.folderId[0]
+      : req.params.folderId;
+
+    if (!folderId) {
+      res.status(400).json({ error: "Missing folderId" });
+      return;
+    }
+
+    const { photoIds } = req.body as { photoIds?: string[] };
+
+    if (!Array.isArray(photoIds) || photoIds.length === 0) {
+      res.status(400).json({ error: "photoIds must be a non-empty array" });
+      return;
+    }
+
+    const [folder] = await db
+      .select({ id: foldersTable.id })
+      .from(foldersTable)
+      .where(and(eq(foldersTable.id, folderId), eq(foldersTable.userId, userId)));
+
+    if (!folder) {
+      res.status(404).json({ error: "Folder not found" });
+      return;
+    }
+
+    const uniquePhotoIds = Array.from(new Set(photoIds));
+
+    await db
+      .delete(photoFoldersTable)
+      .where(
+        and(
+          eq(photoFoldersTable.folderId, folderId),
+          inArray(photoFoldersTable.photoId, uniquePhotoIds),
+        ),
+      );
+
+    res.json({
+      ok: true,
+      folderId,
+      removedCount: uniquePhotoIds.length,
+    });
+  },
+);
 export default router;

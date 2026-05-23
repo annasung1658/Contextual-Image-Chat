@@ -230,6 +230,9 @@ const [folderName, setFolderName] = useState("");
   const [isUploading, setIsUploading] = useState(false);
   const [localPhotos, setLocalPhotos] = useState<Photo[]>([]);
   const [isFiltered, setIsFiltered] = useState(false);
+  const [activeFolder, setActiveFolder] = useState<Folder | null>(null);
+const [editingFolder, setEditingFolder] = useState<Folder | null>(null);
+const [editingFolderName, setEditingFolderName] = useState("");
 
   const { data, isLoading, isError, error, refetch, isRefetching } = useQuery({
     queryKey: ["photos"],
@@ -278,6 +281,7 @@ const { data: foldersData } = useQuery({
   const restoreAllPhotos = useCallback(() => {
   setLocalPhotos(data?.photos ?? []);
   setIsFiltered(false);
+  setActiveFolder(null);
   setSelectionMode(false);
   setSelectedPhotoIds(new Set());
 }, [data]);
@@ -495,6 +499,7 @@ const handleOpenFavoritesFolder = useCallback(() => {
 
   setLocalPhotos(favoritePhotos);
   setIsFiltered(true);
+  setActiveFolder(null);
   setSelectionMode(false);
   setSelectedPhotoIds(new Set());
 }, [data, localPhotos]);
@@ -507,6 +512,7 @@ const handleOpenFolder = useCallback(
 
       setLocalPhotos(result.photos);
       setIsFiltered(true);
+      setActiveFolder(result.folder);
       setSelectionMode(false);
       setSelectedPhotoIds(new Set());
     } catch (err) {
@@ -516,6 +522,170 @@ const handleOpenFolder = useCallback(
   },
   [],
 );
+const handleAddSelectedPhotosToFolder = useCallback(
+  async (folder: Folder) => {
+    const photoIds = Array.from(selectedPhotoIds);
+
+    if (photoIds.length === 0) {
+      Alert.alert("사진 선택 필요", "폴더에 추가할 사진을 선택해 주세요.");
+      return;
+    }
+
+    try {
+      await apiFetch(`/folders/${folder.id}/photos`, {
+        method: "POST",
+        body: JSON.stringify({
+          photoIds,
+        }),
+      });
+
+      Alert.alert("추가 완료", `"${folder.name}" 폴더에 사진을 추가했습니다.`);
+
+      setSelectedPhotoIds(new Set());
+      setSelectionMode(false);
+      setFolderName("");
+
+      queryClient.invalidateQueries({ queryKey: ["folders"] }).catch(() => {});
+    } catch (err) {
+      console.error("[Folder] add photos failed:", err);
+      Alert.alert("추가 실패", "기존 폴더에 사진을 추가하지 못했습니다.");
+    }
+  },
+  [selectedPhotoIds, queryClient],
+);
+const handleRenameFolder = useCallback(async () => {
+  if (!editingFolder) return;
+
+  const name = editingFolderName.trim();
+
+  if (!name) {
+    Alert.alert("폴더 이름 필요", "새 폴더 이름을 입력해 주세요.");
+    return;
+  }
+
+  try {
+    const result = await apiFetch<{ folder: Folder }>(
+      `/folders/${editingFolder.id}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({
+          name,
+        }),
+      },
+    );
+
+    setEditingFolder(null);
+    setEditingFolderName("");
+
+    if (activeFolder?.id === editingFolder.id) {
+      setActiveFolder(result.folder);
+    }
+
+    queryClient.invalidateQueries({ queryKey: ["folders"] }).catch(() => {});
+
+    Alert.alert("수정 완료", "폴더 이름을 수정했습니다.");
+  } catch (err) {
+    console.error("[Folder] rename failed:", err);
+    Alert.alert("수정 실패", "폴더 이름을 수정하지 못했습니다.");
+  }
+}, [editingFolder, editingFolderName, activeFolder, queryClient]);
+const handleDeleteFolder = useCallback(
+  async (folder: Folder) => {
+    const runDelete = async () => {
+      try {
+        await apiFetch(`/folders/${folder.id}`, {
+          method: "DELETE",
+        });
+
+        if (activeFolder?.id === folder.id) {
+          restoreAllPhotos();
+        }
+
+        queryClient.invalidateQueries({ queryKey: ["folders"] }).catch(() => {});
+
+        Alert.alert("삭제 완료", `"${folder.name}" 폴더를 삭제했습니다.`);
+      } catch (err) {
+        console.error("[Folder] delete failed:", err);
+        Alert.alert("삭제 실패", "폴더를 삭제하지 못했습니다.");
+      }
+    };
+
+    if (Platform.OS === "web") {
+      const ok = window.confirm(`"${folder.name}" 폴더를 삭제할까요?`);
+      if (!ok) return;
+      await runDelete();
+      return;
+    }
+
+    Alert.alert("폴더 삭제", `"${folder.name}" 폴더를 삭제할까요?`, [
+      { text: "취소", style: "cancel" },
+      {
+        text: "삭제",
+        style: "destructive",
+        onPress: runDelete,
+      },
+    ]);
+  },
+  [activeFolder, restoreAllPhotos, queryClient],
+);
+const handleRemoveSelectedPhotosFromFolder = useCallback(async () => {
+  if (!activeFolder) {
+    Alert.alert("폴더 선택 필요", "먼저 폴더를 열어 주세요.");
+    return;
+  }
+
+  const photoIds = Array.from(selectedPhotoIds);
+
+  if (photoIds.length === 0) {
+    Alert.alert("사진 선택 필요", "폴더에서 제거할 사진을 선택해 주세요.");
+    return;
+  }
+
+  const runRemove = async () => {
+    try {
+      await apiFetch(`/folders/${activeFolder.id}/photos`, {
+        method: "DELETE",
+        body: JSON.stringify({
+          photoIds,
+        }),
+      });
+
+      setLocalPhotos((prev) =>
+        prev.filter((photo) => !photoIds.includes(photo.id)),
+      );
+
+      setSelectedPhotoIds(new Set());
+      setSelectionMode(false);
+
+      Alert.alert("제거 완료", "선택한 사진을 폴더에서 제거했습니다.");
+    } catch (err) {
+      console.error("[Folder] remove photos failed:", err);
+      Alert.alert("제거 실패", "폴더에서 사진을 제거하지 못했습니다.");
+    }
+  };
+
+  if (Platform.OS === "web") {
+    const ok = window.confirm(
+      `선택한 사진 ${photoIds.length}장을 이 폴더에서 제거할까요?`,
+    );
+    if (!ok) return;
+    await runRemove();
+    return;
+  }
+
+  Alert.alert(
+    "폴더에서 제거",
+    `선택한 사진 ${photoIds.length}장을 이 폴더에서 제거할까요?`,
+    [
+      { text: "취소", style: "cancel" },
+      {
+        text: "제거",
+        style: "destructive",
+        onPress: runRemove,
+      },
+    ],
+  );
+}, [activeFolder, selectedPhotoIds]);
   /* ── compress image before upload ── */
   const compressImage = useCallback(
     async (
@@ -856,15 +1026,37 @@ const handleDeletePhoto = useCallback(
   </TouchableOpacity>
 
   {foldersData?.folders?.map((folder) => (
+  <View key={folder.id} style={styles.folderManageChip}>
     <TouchableOpacity
-      key={folder.id}
-      style={styles.folderChip}
+      style={styles.folderChipMain}
       onPress={() => handleOpenFolder(folder)}
+      onLongPress={() => {
+        setEditingFolder(folder);
+        setEditingFolderName(folder.name);
+      }}
     >
       <Feather name="folder" size={14} color="#6366f1" />
       <Text style={styles.folderChipText}>{folder.name}</Text>
     </TouchableOpacity>
-  ))}
+
+    <TouchableOpacity
+      style={styles.folderSmallIconBtn}
+      onPress={() => {
+        setEditingFolder(folder);
+        setEditingFolderName(folder.name);
+      }}
+    >
+      <Feather name="edit-2" size={12} color="#6366f1" />
+    </TouchableOpacity>
+
+    <TouchableOpacity
+      style={styles.folderSmallIconBtn}
+      onPress={() => handleDeleteFolder(folder)}
+    >
+      <Feather name="trash-2" size={12} color="#EF4444" />
+    </TouchableOpacity>
+  </View>
+))}
 </ScrollView>
 
     {selectionMode ? (
@@ -889,32 +1081,66 @@ const handleDeletePhoto = useCallback(
         <Text style={styles.createFolderBtnText}>폴더 만들기</Text>
       </TouchableOpacity>
     </View>
+<View style={styles.selectedActionRow}>
+  <TouchableOpacity
+    onPress={handleFavoriteSelectedPhotos}
+    style={[
+      styles.selectedFavoriteBtn,
+      { opacity: selectedPhotoIds.size === 0 ? 0.45 : 1 },
+    ]}
+    disabled={selectedPhotoIds.size === 0}
+  >
+    <Feather name="heart" size={14} color="#EF4444" />
+    <Text style={styles.selectedFavoriteBtnText}>즐겨찾기</Text>
+  </TouchableOpacity>
 
-    <View style={styles.selectedActionRow}>
+  <TouchableOpacity
+    onPress={handleDeleteSelectedPhotos}
+    style={[
+      styles.selectedDeleteBtn,
+      { opacity: selectedPhotoIds.size === 0 ? 0.45 : 1 },
+    ]}
+    disabled={selectedPhotoIds.size === 0}
+  >
+    <Feather name="trash-2" size={14} color="#FFFFFF" />
+    <Text style={styles.selectedDeleteBtnText}>삭제</Text>
+  </TouchableOpacity>
+</View>
+    {foldersData?.folders?.length ? (
+  <ScrollView
+    horizontal
+    showsHorizontalScrollIndicator={false}
+    contentContainerStyle={styles.addToFolderRow}
+  >
+    {foldersData.folders.map((folder) => (
       <TouchableOpacity
-        onPress={handleFavoriteSelectedPhotos}
-        style={[
-          styles.selectedFavoriteBtn,
-          { opacity: selectedPhotoIds.size === 0 ? 0.45 : 1 },
-        ]}
+        key={folder.id}
+        style={styles.addToFolderBtn}
+        onPress={() => handleAddSelectedPhotosToFolder(folder)}
         disabled={selectedPhotoIds.size === 0}
       >
-        <Feather name="heart" size={14} color="#EF4444" />
-        <Text style={styles.selectedFavoriteBtnText}>즐겨찾기</Text>
+        <Feather name="folder-plus" size={13} color="#6366f1" />
+        <Text style={styles.addToFolderBtnText}>{folder.name}에 추가</Text>
       </TouchableOpacity>
+    ))}
+  </ScrollView>
+) : null}
 
-      <TouchableOpacity
-        onPress={handleDeleteSelectedPhotos}
-        style={[
-          styles.selectedDeleteBtn,
-          { opacity: selectedPhotoIds.size === 0 ? 0.45 : 1 },
-        ]}
-        disabled={selectedPhotoIds.size === 0}
-      >
-        <Feather name="trash-2" size={14} color="#FFFFFF" />
-        <Text style={styles.selectedDeleteBtnText}>선택 삭제</Text>
-      </TouchableOpacity>
-    </View>
+{activeFolder ? (
+  <TouchableOpacity
+    onPress={handleRemoveSelectedPhotosFromFolder}
+    style={[
+      styles.removeFromFolderBtn,
+      { opacity: selectedPhotoIds.size === 0 ? 0.45 : 1 },
+    ]}
+    disabled={selectedPhotoIds.size === 0}
+  >
+    <Feather name="x-circle" size={14} color="#EF4444" />
+    <Text style={styles.removeFromFolderBtnText}>
+      현재 폴더에서 제거
+    </Text>
+  </TouchableOpacity>
+) : null}
   </View>
 ) : null}
   </View>
@@ -1096,6 +1322,51 @@ const handleDeletePhoto = useCallback(
   onToggleFavorite={handleToggleFavorite}
 />
 ) : null}
+{editingFolder ? (
+  <Modal
+    visible
+    transparent
+    animationType="fade"
+    onRequestClose={() => {
+      setEditingFolder(null);
+      setEditingFolderName("");
+    }}
+  >
+    <View style={styles.editFolderOverlay}>
+      <View style={styles.editFolderBox}>
+        <Text style={styles.editFolderTitle}>폴더 이름 수정</Text>
+
+        <TextInput
+          style={styles.editFolderInput}
+          value={editingFolderName}
+          onChangeText={setEditingFolderName}
+          placeholder="새 폴더 이름"
+          placeholderTextColor="#9CA3AF"
+          autoFocus
+        />
+
+        <View style={styles.editFolderActions}>
+          <TouchableOpacity
+            style={styles.editFolderCancelBtn}
+            onPress={() => {
+              setEditingFolder(null);
+              setEditingFolderName("");
+            }}
+          >
+            <Text style={styles.editFolderCancelText}>취소</Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={styles.editFolderSaveBtn}
+            onPress={handleRenameFolder}
+          >
+            <Text style={styles.editFolderSaveText}>저장</Text>
+          </TouchableOpacity>
+        </View>
+      </View>
+    </View>
+  </Modal>
+) : null}
     </View>
   );
 }
@@ -1142,6 +1413,137 @@ const styles = StyleSheet.create({
     fontWeight: "700",
     color: "#6366f1",
   },
+  folderManageChip: {
+  flexDirection: "row",
+  alignItems: "center",
+  borderRadius: 999,
+  backgroundColor: "#EEF2FF",
+  overflow: "hidden",
+},
+
+folderChipMain: {
+  flexDirection: "row",
+  alignItems: "center",
+  gap: 6,
+  paddingLeft: 12,
+  paddingRight: 8,
+  paddingVertical: 8,
+},
+
+folderSmallIconBtn: {
+  width: 30,
+  height: 34,
+  alignItems: "center",
+  justifyContent: "center",
+},
+
+addToFolderRow: {
+  marginTop: 8,
+  gap: 8,
+},
+
+addToFolderBtn: {
+  flexDirection: "row",
+  alignItems: "center",
+  gap: 6,
+  paddingHorizontal: 12,
+  paddingVertical: 8,
+  borderRadius: 999,
+  backgroundColor: "#EEF2FF",
+},
+
+addToFolderBtnText: {
+  fontSize: 12,
+  fontWeight: "700",
+  color: "#6366f1",
+},
+
+removeFromFolderBtn: {
+  marginTop: 8,
+  height: 40,
+  borderRadius: 12,
+  backgroundColor: "#FEE2E2",
+  alignItems: "center",
+  justifyContent: "center",
+  flexDirection: "row",
+  gap: 6,
+},
+
+removeFromFolderBtnText: {
+  fontSize: 13,
+  fontWeight: "700",
+  color: "#EF4444",
+},
+
+editFolderOverlay: {
+  flex: 1,
+  backgroundColor: "rgba(0,0,0,0.35)",
+  alignItems: "center",
+  justifyContent: "center",
+  padding: 24,
+},
+
+editFolderBox: {
+  width: "100%",
+  maxWidth: 360,
+  borderRadius: 20,
+  backgroundColor: "#FFFFFF",
+  padding: 18,
+},
+
+editFolderTitle: {
+  fontSize: 18,
+  fontWeight: "700",
+  color: "#111827",
+  marginBottom: 12,
+},
+
+editFolderInput: {
+  height: 44,
+  borderRadius: 12,
+  borderWidth: 1,
+  borderColor: "#D1D5DB",
+  paddingHorizontal: 12,
+  fontSize: 14,
+  color: "#111827",
+},
+
+editFolderActions: {
+  marginTop: 14,
+  flexDirection: "row",
+  justifyContent: "flex-end",
+  gap: 8,
+},
+
+editFolderCancelBtn: {
+  height: 38,
+  paddingHorizontal: 14,
+  borderRadius: 10,
+  backgroundColor: "#F3F4F6",
+  alignItems: "center",
+  justifyContent: "center",
+},
+
+editFolderCancelText: {
+  fontSize: 13,
+  fontWeight: "700",
+  color: "#4B5563",
+},
+
+editFolderSaveBtn: {
+  height: 38,
+  paddingHorizontal: 14,
+  borderRadius: 10,
+  backgroundColor: "#6366f1",
+  alignItems: "center",
+  justifyContent: "center",
+},
+
+editFolderSaveText: {
+  fontSize: 13,
+  fontWeight: "700",
+  color: "#FFFFFF",
+},
 folderCreateBox: {
   marginTop: 10,
   flexDirection: "row",
