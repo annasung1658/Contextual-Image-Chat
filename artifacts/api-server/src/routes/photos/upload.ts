@@ -1,10 +1,16 @@
 import { Router, type IRouter } from "express";
 import multer from "multer";
-import { eq } from "drizzle-orm";
+import { and, desc, eq, inArray } from "drizzle-orm";
 import { v4 as uuidv4 } from "uuid";
-import { db, photosTable, analysisQueueTable } from "@workspace/db";
+import {
+  db,
+  photosTable,
+  analysisQueueTable,
+  foldersTable,
+  photoFoldersTable,
+} from "@workspace/db";
 import { requireApiKey } from "../../middlewares/apiKey";
-import { uploadToR2 } from "../../lib/r2";
+import { deleteFromR2, uploadToR2 } from "../../lib/r2";
 import { extractExif } from "../../lib/exif";
 import { enqueuePhotoAnalysis } from "../../lib/queue";
 
@@ -166,7 +172,6 @@ router.get(
     const limitNum = Math.min(parseInt(limit, 10) || 100, 500);
     const offsetNum = parseInt(offset, 10) || 0;
 
-    const { desc } = await import("drizzle-orm");
     const photos = await db
       .select({
         id: photosTable.id,
@@ -238,5 +243,354 @@ router.get(
     });
   },
 );
+// ── DELETE /api/photos/:photoId — Delete a photo ─────────────────────────────
+router.delete(
+  "/photos/:photoId",
+  requireApiKey,
+  async (req, res): Promise<void> => {
+    const rawUserId = req.headers["x-user-id"];
+    const userId = Array.isArray(rawUserId) ? rawUserId[0] : rawUserId;
 
+    if (!userId) {
+      res.status(400).json({ error: "Missing x-user-id header" });
+      return;
+    }
+
+    const rawPhotoId = Array.isArray(req.params.photoId)
+      ? req.params.photoId[0]
+      : req.params.photoId;
+
+    if (!rawPhotoId) {
+      res.status(400).json({ error: "Missing photoId" });
+      return;
+    }
+
+    const [photo] = await db
+      .select({
+        id: photosTable.id,
+        storageKey: photosTable.storageKey,
+      })
+      .from(photosTable)
+      .where(and(eq(photosTable.id, rawPhotoId), eq(photosTable.userId, userId)));
+
+    if (!photo) {
+      res.status(404).json({ error: "Photo not found" });
+      return;
+    }
+
+    try {
+      await db
+        .delete(photosTable)
+        .where(and(eq(photosTable.id, rawPhotoId), eq(photosTable.userId, userId)));
+    } catch (err) {
+      req.log.error({ err, photoId: rawPhotoId }, "DB delete failed");
+      res.status(500).json({ error: "Failed to delete photo metadata" });
+      return;
+    }
+
+    try {
+      await deleteFromR2(photo.storageKey);
+    } catch (err) {
+      req.log.warn(
+        { err, photoId: rawPhotoId, storageKey: photo.storageKey },
+        "R2 delete failed after DB delete",
+      );
+    }
+
+    res.json({ ok: true, photoId: rawPhotoId });
+  },
+);
+// ── POST /api/photos/:photoId/favorite — Toggle favorite ─────────────────────
+router.post(
+  "/photos/:photoId/favorite",
+  requireApiKey,
+  async (req, res): Promise<void> => {
+    const rawUserId = req.headers["x-user-id"];
+    const userId = Array.isArray(rawUserId) ? rawUserId[0] : rawUserId;
+
+    if (!userId) {
+      res.status(400).json({ error: "Missing x-user-id header" });
+      return;
+    }
+
+    const rawPhotoId = Array.isArray(req.params.photoId)
+      ? req.params.photoId[0]
+      : req.params.photoId;
+
+    if (!rawPhotoId) {
+      res.status(400).json({ error: "Missing photoId" });
+      return;
+    }
+
+    const [photo] = await db
+      .select({
+        id: photosTable.id,
+        isFavorite: photosTable.isFavorite,
+      })
+      .from(photosTable)
+      .where(and(eq(photosTable.id, rawPhotoId), eq(photosTable.userId, userId)));
+
+    if (!photo) {
+      res.status(404).json({ error: "Photo not found" });
+      return;
+    }
+
+    const nextFavorite = !photo.isFavorite;
+
+    const [updatedPhoto] = await db
+      .update(photosTable)
+      .set({
+        isFavorite: nextFavorite,
+      })
+      .where(and(eq(photosTable.id, rawPhotoId), eq(photosTable.userId, userId)))
+      .returning({
+        id: photosTable.id,
+        isFavorite: photosTable.isFavorite,
+      });
+
+    res.json({
+      ok: true,
+      photoId: updatedPhoto.id,
+      isFavorite: updatedPhoto.isFavorite,
+    });
+  },
+);
+// ── GET /api/folders — List folders ──────────────────────────────────────────
+router.get(
+  "/folders",
+  requireApiKey,
+  async (req, res): Promise<void> => {
+    const rawUserId = req.headers["x-user-id"];
+    const userId = Array.isArray(rawUserId) ? rawUserId[0] : rawUserId;
+
+    if (!userId) {
+      res.status(400).json({ error: "Missing x-user-id header" });
+      return;
+    }
+
+    const folders = await db
+      .select({
+        id: foldersTable.id,
+        name: foldersTable.name,
+        createdAt: foldersTable.createdAt,
+      })
+      .from(foldersTable)
+      .where(eq(foldersTable.userId, userId))
+      .orderBy(desc(foldersTable.createdAt));
+
+    res.json({ folders });
+  },
+);
+
+// ── POST /api/folders — Create folder with selected photos ───────────────────
+router.post(
+  "/folders",
+  requireApiKey,
+  async (req, res): Promise<void> => {
+    const rawUserId = req.headers["x-user-id"];
+    const userId = Array.isArray(rawUserId) ? rawUserId[0] : rawUserId;
+
+    if (!userId) {
+      res.status(400).json({ error: "Missing x-user-id header" });
+      return;
+    }
+
+    const { name, photoIds } = req.body as {
+      name?: string;
+      photoIds?: string[];
+    };
+
+    const folderName = name?.trim();
+
+    if (!folderName) {
+      res.status(400).json({ error: "Folder name is required" });
+      return;
+    }
+
+    if (!Array.isArray(photoIds) || photoIds.length === 0) {
+      res.status(400).json({ error: "photoIds must be a non-empty array" });
+      return;
+    }
+
+    const uniquePhotoIds = Array.from(new Set(photoIds));
+
+    const ownedPhotos = await db
+      .select({ id: photosTable.id })
+      .from(photosTable)
+      .where(
+        and(
+          eq(photosTable.userId, userId),
+          inArray(photosTable.id, uniquePhotoIds),
+        ),
+      );
+
+    if (ownedPhotos.length === 0) {
+      res.status(400).json({ error: "No valid photos selected" });
+      return;
+    }
+
+    const validPhotoIds = ownedPhotos.map((photo) => photo.id);
+
+    const [folder] = await db
+      .insert(foldersTable)
+      .values({
+        userId,
+        name: folderName,
+      })
+      .returning({
+        id: foldersTable.id,
+        name: foldersTable.name,
+        createdAt: foldersTable.createdAt,
+      });
+
+    await db.insert(photoFoldersTable).values(
+      validPhotoIds.map((photoId) => ({
+        folderId: folder.id,
+        photoId,
+      })),
+    );
+
+    res.status(201).json({
+      folder,
+      photoCount: validPhotoIds.length,
+    });
+  },
+);
+
+// ── GET /api/folders/:folderId/photos — List photos in folder ────────────────
+router.get(
+  "/folders/:folderId/photos",
+  requireApiKey,
+  async (req, res): Promise<void> => {
+    const rawUserId = req.headers["x-user-id"];
+    const userId = Array.isArray(rawUserId) ? rawUserId[0] : rawUserId;
+
+    if (!userId) {
+      res.status(400).json({ error: "Missing x-user-id header" });
+      return;
+    }
+
+    const folderId = Array.isArray(req.params.folderId)
+      ? req.params.folderId[0]
+      : req.params.folderId;
+
+    if (!folderId) {
+      res.status(400).json({ error: "Missing folderId" });
+      return;
+    }
+
+    const [folder] = await db
+      .select({
+        id: foldersTable.id,
+        name: foldersTable.name,
+      })
+      .from(foldersTable)
+      .where(and(eq(foldersTable.id, folderId), eq(foldersTable.userId, userId)));
+
+    if (!folder) {
+      res.status(404).json({ error: "Folder not found" });
+      return;
+    }
+
+    const photos = await db
+      .select({
+        id: photosTable.id,
+        storageUrl: photosTable.storageUrl,
+        thumbnailUrl: photosTable.thumbnailUrl,
+        takenAt: photosTable.takenAt,
+        searchKeywords: photosTable.searchKeywords,
+        geminiAnalysis: photosTable.geminiAnalysis,
+        locationName: photosTable.locationName,
+        latitude: photosTable.latitude,
+        longitude: photosTable.longitude,
+        isFavorite: photosTable.isFavorite,
+        createdAt: photosTable.createdAt,
+      })
+      .from(photoFoldersTable)
+      .innerJoin(photosTable, eq(photoFoldersTable.photoId, photosTable.id))
+      .where(eq(photoFoldersTable.folderId, folderId))
+      .orderBy(desc(photosTable.takenAt), desc(photosTable.createdAt));
+
+    res.json({
+      folder,
+      photos,
+    });
+  },
+);
+
+// ── POST /api/folders/:folderId/photos — Add photos to existing folder ───────
+router.post(
+  "/folders/:folderId/photos",
+  requireApiKey,
+  async (req, res): Promise<void> => {
+    const rawUserId = req.headers["x-user-id"];
+    const userId = Array.isArray(rawUserId) ? rawUserId[0] : rawUserId;
+
+    if (!userId) {
+      res.status(400).json({ error: "Missing x-user-id header" });
+      return;
+    }
+
+    const folderId = Array.isArray(req.params.folderId)
+      ? req.params.folderId[0]
+      : req.params.folderId;
+
+    if (!folderId) {
+      res.status(400).json({ error: "Missing folderId" });
+      return;
+    }
+
+    const { photoIds } = req.body as {
+      photoIds?: string[];
+    };
+
+    if (!Array.isArray(photoIds) || photoIds.length === 0) {
+      res.status(400).json({ error: "photoIds must be a non-empty array" });
+      return;
+    }
+
+    const [folder] = await db
+      .select({ id: foldersTable.id })
+      .from(foldersTable)
+      .where(and(eq(foldersTable.id, folderId), eq(foldersTable.userId, userId)));
+
+    if (!folder) {
+      res.status(404).json({ error: "Folder not found" });
+      return;
+    }
+
+    const uniquePhotoIds = Array.from(new Set(photoIds));
+
+    const ownedPhotos = await db
+      .select({ id: photosTable.id })
+      .from(photosTable)
+      .where(
+        and(
+          eq(photosTable.userId, userId),
+          inArray(photosTable.id, uniquePhotoIds),
+        ),
+      );
+
+    if (ownedPhotos.length === 0) {
+      res.status(400).json({ error: "No valid photos selected" });
+      return;
+    }
+
+    const values = ownedPhotos.map((photo) => ({
+      folderId,
+      photoId: photo.id,
+    }));
+
+    await db
+      .insert(photoFoldersTable)
+      .values(values)
+      .onConflictDoNothing();
+
+    res.json({
+      ok: true,
+      folderId,
+      photoCount: ownedPhotos.length,
+    });
+  },
+);
 export default router;

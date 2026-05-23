@@ -6,7 +6,9 @@ if (!process.env.DATABASE_URL) {
 }
 
 export default defineConfig({
-  schema: path.join(__dirname, "./src/schema/index.ts"),
+  // path.resolve와 정규식을 섞어서 더 확실하게 경로를 잡습니다.
+  schema: "./src/schema/index.ts", 
+  out: "./drizzle", // 이 줄이 없다면 추가해 주세요!
   dialect: "postgresql",
   dbCredentials: {
     url: process.env.DATABASE_URL,

@@ -12,7 +12,7 @@ function getBaseUrl(): string {
   if (process.env.EXPO_PUBLIC_API_BASE_URL) {
     return process.env.EXPO_PUBLIC_API_BASE_URL;
   }
-  return "http://localhost:8080";
+  return "http://localhost:12345";
 }
 
 export const API_BASE_URL = getBaseUrl();

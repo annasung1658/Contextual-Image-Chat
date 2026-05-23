@@ -2,13 +2,14 @@ import { Image } from "expo-image";
 import { Feather } from "@expo/vector-icons";
 import * as ImagePicker from "expo-image-picker";
 import * as ImageManipulator from "expo-image-manipulator";
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
   Dimensions,
   FlatList,
   Keyboard,
+  Modal,
   Platform,
   RefreshControl,
   SafeAreaView,
@@ -19,7 +20,6 @@ import {
   TextInput,
   TouchableOpacity,
   View,
-  Modal,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -41,42 +41,53 @@ interface Photo {
   locationName: string | null;
   isFavorite: boolean;
   createdAt: string;
+  similarity?: number;
+}
+interface Folder {
+  id: string;
+  name: string;
+  createdAt: string;
+}
+interface ChatMessage {
+  role: "user" | "model";
+  content: string;
 }
 
-interface SearchResult extends Photo {
-  similarity: number;
-}
-
-interface SearchIntent {
-  startDate: string | null;
-  endDate: string | null;
-  keywords: string[];
-  category: string | null;
-}
-
-interface SearchResponse {
-  query: string;
-  intent: SearchIntent;
-  results: SearchResult[];
+interface ChatResponse {
+  mode?: "chat" | "search";
+  reply?: string;
+  results?: Photo[];
+  error?: string;
 }
 
 /* ─── constants ──────────────────────────────────────── */
 const COLUMNS = 3;
 const GAP = 8;
 const H_PAD = 16;
-const { width: W } = Dimensions.get("window");
+const { width: W, height: H } = Dimensions.get("window");
 const TILE = (W - H_PAD * 2 - GAP * (COLUMNS - 1)) / COLUMNS;
-const SEARCH_BAR_H = 72;
 
 /* ─── helpers ────────────────────────────────────────── */
 function formatDate(iso: string | null) {
   if (!iso) return "";
   const d = new Date(iso);
-  return `${d.getFullYear()}.${String(d.getMonth() + 1).padStart(2, "0")}.${String(d.getDate()).padStart(2, "0")}`;
+  return `${d.getFullYear()}.${String(d.getMonth() + 1).padStart(2, "0")}.${String(
+    d.getDate(),
+  ).padStart(2, "0")}`;
 }
 
 /* ─── PhotoDetail modal ──────────────────────────────── */
-function PhotoDetail({ photo, onClose }: { photo: Photo; onClose: () => void }) {
+function PhotoDetail({
+  photo,
+  onClose,
+  onDelete,
+  onToggleFavorite,
+}: {
+  photo: Photo;
+  onClose: () => void;
+  onDelete: (photo: Photo) => void;
+  onToggleFavorite: (photo: Photo) => void;
+}) {
   const tags = photo.geminiAnalysis?.tags ?? photo.searchKeywords ?? [];
   const description = photo.geminiAnalysis?.description;
   const textInImage = photo.geminiAnalysis?.text_in_image;
@@ -91,7 +102,19 @@ function PhotoDetail({ photo, onClose }: { photo: Photo; onClose: () => void }) 
           <Text style={styles.modalTitle}>
             {formatDate(photo.takenAt ?? photo.createdAt)}
           </Text>
-          <View style={{ width: 48 }} />
+          <View style={styles.modalActions}>
+  <TouchableOpacity onPress={() => onToggleFavorite(photo)} style={styles.iconBtn}>
+    <Feather
+      name="heart"
+      size={20}
+      color={photo.isFavorite ? "#EF4444" : "#9CA3AF"}
+    />
+  </TouchableOpacity>
+
+  <TouchableOpacity onPress={() => onDelete(photo)} style={styles.iconBtn}>
+    <Feather name="trash-2" size={20} color="#EF4444" />
+  </TouchableOpacity>
+</View>
         </View>
 
         <ScrollView>
@@ -108,6 +131,7 @@ function PhotoDetail({ photo, onClose }: { photo: Photo; onClose: () => void }) 
                 <Text style={styles.metaValue}>{description}</Text>
               </View>
             ) : null}
+
             {tags.length > 0 ? (
               <View style={styles.metaCard}>
                 <Text style={styles.metaLabel}>태그</Text>
@@ -120,12 +144,14 @@ function PhotoDetail({ photo, onClose }: { photo: Photo; onClose: () => void }) 
                 </View>
               </View>
             ) : null}
+
             {textInImage ? (
               <View style={styles.metaCard}>
                 <Text style={styles.metaLabel}>이미지 속 텍스트</Text>
                 <Text style={styles.metaValue}>{textInImage}</Text>
               </View>
             ) : null}
+
             {photo.locationName ? (
               <View style={styles.metaCard}>
                 <Text style={styles.metaLabel}>위치</Text>
@@ -140,9 +166,16 @@ function PhotoDetail({ photo, onClose }: { photo: Photo; onClose: () => void }) 
 }
 
 /* ─── PhotoTile ──────────────────────────────────────── */
-function PhotoTile({ photo, onPress }: { photo: Photo; onPress: () => void }) {
-  const topKeyword =
-    photo.geminiAnalysis?.tags?.[0] ?? photo.searchKeywords?.[0] ?? null;
+function PhotoTile({
+  photo,
+  onPress,
+  selected,
+}: {
+  photo: Photo;
+  onPress: () => void;
+  selected: boolean;
+}) {
+  const topKeyword = photo.geminiAnalysis?.tags?.[0] ?? photo.searchKeywords?.[0] ?? null;
 
   return (
     <TouchableOpacity onPress={onPress} style={styles.tile} activeOpacity={0.88}>
@@ -152,6 +185,16 @@ function PhotoTile({ photo, onPress }: { photo: Photo; onPress: () => void }) {
         contentFit="cover"
         transition={200}
       />
+      {selected ? (
+  <View style={styles.selectedBadge}>
+    <Feather name="check" size={16} color="#FFFFFF" />
+  </View>
+) : null}
+      {photo.isFavorite ? (
+  <View style={styles.favoriteBadge}>
+    <Feather name="heart" size={13} color="#EF4444" />
+  </View>
+) : null}
       {topKeyword ? (
         <View style={styles.tileOverlay}>
           <Text style={styles.tileLabel} numberOfLines={1}>
@@ -167,35 +210,26 @@ function PhotoTile({ photo, onPress }: { photo: Photo; onPress: () => void }) {
 export default function GalleryScreen() {
   const insets = useSafeAreaInsets();
   const queryClient = useQueryClient();
-  const inputRef = useRef<TextInput>(null);
+  const chatScrollRef = useRef<ScrollView>(null);
 
   const [selectedPhoto, setSelectedPhoto] = useState<Photo | null>(null);
-  const [query, setQuery] = useState("");
-  const [searchResponse, setSearchResponse] = useState<SearchResponse | null>(null);
-  const [isSearching, setIsSearching] = useState(false);
-  const [searchError, setSearchError] = useState<string | null>(null);
+const [selectionMode, setSelectionMode] = useState(false);
+const [selectedPhotoIds, setSelectedPhotoIds] = useState<Set<string>>(new Set());
+const [folderName, setFolderName] = useState("");
+  const [chatOpen, setChatOpen] = useState(false);
+  const [input, setInput] = useState("");
+  const [messages, setMessages] = useState<ChatMessage[]>([
+    {
+      role: "model",
+      content: "안녕하세요. 사진 검색을 도와드릴게요.",
+    },
+  ]);
+  const [chatLoading, setChatLoading] = useState(false);
+  const [chatError, setChatError] = useState<string | null>(null);
+
   const [isUploading, setIsUploading] = useState(false);
-  /* last-known-good photo list — never cleared by a failed refetch */
   const [localPhotos, setLocalPhotos] = useState<Photo[]>([]);
-  /* keyboard offset for Android — moves search bar above keyboard */
-  const [keyboardOffset, setKeyboardOffset] = useState(0);
-
-  useEffect(() => {
-    const showEvent = Platform.OS === "android" ? "keyboardDidShow" : "keyboardWillShow";
-    const hideEvent = Platform.OS === "android" ? "keyboardDidHide" : "keyboardWillHide";
-    const showSub = Keyboard.addListener(showEvent, (e) => {
-      setKeyboardOffset(e.endCoordinates.height);
-    });
-    const hideSub = Keyboard.addListener(hideEvent, () => {
-      setKeyboardOffset(0);
-    });
-    return () => {
-      showSub.remove();
-      hideSub.remove();
-    };
-  }, []);
-
-  const isSearchMode = searchResponse !== null || isSearching;
+  const [isFiltered, setIsFiltered] = useState(false);
 
   const { data, isLoading, isError, error, refetch, isRefetching } = useQuery({
     queryKey: ["photos"],
@@ -214,52 +248,311 @@ export default function GalleryScreen() {
     staleTime: 30_000,
     placeholderData: keepPreviousData,
   });
-
+const { data: foldersData } = useQuery({
+  queryKey: ["folders"],
+  queryFn: async () => {
+    return apiFetch<{ folders: Folder[] }>("/folders");
+  },
+});
   useEffect(() => {
     if (error) console.error("[Gallery] Query error state:", String(error));
   }, [error]);
 
-  /* sync to local state only on successful response */
   useEffect(() => {
-    if (data?.photos) {
+    if (data?.photos && !isFiltered) {
       setLocalPhotos(data.photos);
     }
-  }, [data]);
+  }, [data, isFiltered]);
 
-  const allPhotos = localPhotos;
-  const searchResults: SearchResult[] = searchResponse?.results ?? [];
-  const displayPhotos: Photo[] = isSearchMode ? searchResults : allPhotos;
+  const allPhotos = useMemo(() => localPhotos, [localPhotos]);
+  const displayPhotos: Photo[] = allPhotos;
 
-  /* ── compress image before upload (max 1920px wide, 72% quality) ── */
-  const compressImage = useCallback(async (
-    asset: ImagePicker.ImagePickerAsset,
-  ): Promise<{ uri: string; mimeType: string; fileName: string }> => {
-    if (Platform.OS === "web") {
-      return {
-        uri: asset.uri,
-        mimeType: asset.mimeType ?? "image/jpeg",
-        fileName: asset.fileName ?? `photo_${Date.now()}.jpg`,
-      };
+  useEffect(() => {
+    if (!chatOpen) return;
+    const timer = setTimeout(() => {
+      chatScrollRef.current?.scrollToEnd({ animated: true });
+    }, 50);
+    return () => clearTimeout(timer);
+  }, [messages, chatLoading, chatOpen]);
+
+  const restoreAllPhotos = useCallback(() => {
+  setLocalPhotos(data?.photos ?? []);
+  setIsFiltered(false);
+  setSelectionMode(false);
+  setSelectedPhotoIds(new Set());
+}, [data]);
+const togglePhotoSelection = useCallback((photoId: string) => {
+  setSelectedPhotoIds((prev) => {
+    const next = new Set(prev);
+
+    if (next.has(photoId)) {
+      next.delete(photoId);
+    } else {
+      next.add(photoId);
     }
-    const MAX_SIDE = 1920;
-    const { width = 0, height = 0 } = asset;
-    const needsResize = width > MAX_SIDE || height > MAX_SIDE;
-    const resize = needsResize
-      ? width >= height
-        ? [{ resize: { width: MAX_SIDE } }]
-        : [{ resize: { height: MAX_SIDE } }]
-      : [];
-    const manipResult = await ImageManipulator.manipulateAsync(
-      asset.uri,
-      resize as ImageManipulator.Action[],
-      { compress: 0.72, format: ImageManipulator.SaveFormat.JPEG },
+
+    return next;
+  });
+}, []);
+const handleCreateFolder = useCallback(async () => {
+  const name = folderName.trim();
+
+  if (!name) {
+    Alert.alert("폴더 이름 필요", "폴더 이름을 입력해 주세요.");
+    return;
+  }
+
+  const photoIds = Array.from(selectedPhotoIds);
+
+  if (photoIds.length === 0) {
+    Alert.alert("사진 선택 필요", "폴더에 넣을 사진을 선택해 주세요.");
+    return;
+  }
+
+  try {
+    await apiFetch("/folders", {
+  method: "POST",
+  body: JSON.stringify({
+    name,
+    photoIds,
+  }),
+});
+
+    Alert.alert("폴더 생성 완료", `"${name}" 폴더를 만들었습니다.`);
+
+    setFolderName("");
+    setSelectedPhotoIds(new Set());
+    setSelectionMode(false);
+
+    queryClient.invalidateQueries({ queryKey: ["folders"] }).catch(() => {});
+  } catch (err) {
+    console.error("[Folder] create failed:", err);
+    Alert.alert("폴더 생성 실패", "폴더를 만들지 못했습니다.");
+  }
+}, [folderName, selectedPhotoIds, queryClient]);
+const handleDeleteSelectedPhotos = useCallback(async () => {
+  const photoIds = Array.from(selectedPhotoIds);
+
+  if (photoIds.length === 0) {
+    if (Platform.OS === "web") {
+      window.alert("삭제할 사진을 선택해 주세요.");
+    } else {
+      Alert.alert("사진 선택 필요", "삭제할 사진을 선택해 주세요.");
+    }
+    return;
+  }
+
+  const ok =
+    Platform.OS === "web"
+      ? window.confirm(`선택한 사진 ${photoIds.length}장을 삭제할까요?`)
+      : true;
+
+  if (!ok) return;
+
+  const runDelete = async () => {
+    try {
+      console.log("[Delete selected] start", photoIds);
+
+      await Promise.all(
+        photoIds.map((photoId) =>
+          apiFetch(`/photos/${photoId}`, {
+            method: "DELETE",
+          }),
+        ),
+      );
+
+      console.log("[Delete selected] success", photoIds);
+
+      setLocalPhotos((prev) =>
+        prev.filter((photo) => !photoIds.includes(photo.id)),
+      );
+
+      setSelectedPhotoIds(new Set());
+      setSelectionMode(false);
+      setFolderName("");
+
+      queryClient.invalidateQueries({ queryKey: ["photos"] }).catch(() => {});
+      queryClient.invalidateQueries({ queryKey: ["folders"] }).catch(() => {});
+
+      if (Platform.OS === "web") {
+        window.alert("선택한 사진을 삭제했습니다.");
+      } else {
+        Alert.alert("삭제 완료", "선택한 사진을 삭제했습니다.");
+      }
+    } catch (err) {
+      console.error("[Delete selected] failed:", err);
+
+      if (Platform.OS === "web") {
+        window.alert("선택한 사진을 삭제하지 못했습니다. 콘솔을 확인해 주세요.");
+      } else {
+        Alert.alert("삭제 실패", "선택한 사진을 삭제하지 못했습니다.");
+      }
+    }
+  };
+
+  if (Platform.OS !== "web") {
+    Alert.alert(
+      "사진 삭제",
+      `선택한 사진 ${photoIds.length}장을 삭제할까요?`,
+      [
+        { text: "취소", style: "cancel" },
+        {
+          text: "삭제",
+          style: "destructive",
+          onPress: runDelete,
+        },
+      ],
     );
-    return {
-      uri: manipResult.uri,
-      mimeType: "image/jpeg",
-      fileName: asset.fileName?.replace(/\.[^.]+$/, ".jpg") ?? `photo_${Date.now()}.jpg`,
-    };
-  }, []);
+    return;
+  }
+
+  await runDelete();
+}, [selectedPhotoIds, queryClient]);
+const handleFavoriteSelectedPhotos = useCallback(async () => {
+  const photoIds = Array.from(selectedPhotoIds);
+
+  if (photoIds.length === 0) {
+    if (Platform.OS === "web") {
+      window.alert("즐겨찾기할 사진을 선택해 주세요.");
+    } else {
+      Alert.alert("사진 선택 필요", "즐겨찾기할 사진을 선택해 주세요.");
+    }
+    return;
+  }
+
+  const photosToFavorite = localPhotos.filter(
+    (photo) => selectedPhotoIds.has(photo.id) && !photo.isFavorite,
+  );
+
+  if (photosToFavorite.length === 0) {
+    if (Platform.OS === "web") {
+      window.alert("선택한 사진은 이미 모두 즐겨찾기 되어 있습니다.");
+    } else {
+      Alert.alert("알림", "선택한 사진은 이미 모두 즐겨찾기 되어 있습니다.");
+    }
+    return;
+  }
+
+  try {
+    console.log(
+      "[Favorite selected] start",
+      photosToFavorite.map((photo) => photo.id),
+    );
+console.log("[Favorite selected] userId", USER_ID);
+console.log("[Favorite selected] apiBaseUrl", API_BASE_URL);
+    await Promise.all(
+      photosToFavorite.map((photo) =>
+        apiFetch(`/photos/${photo.id}/favorite`, {
+  method: "POST",
+}),
+      ),
+    );
+
+    console.log("[Favorite selected] success");
+
+    const favoriteIdSet = new Set(photosToFavorite.map((photo) => photo.id));
+
+    setLocalPhotos((prev) =>
+      prev.map((photo) =>
+        favoriteIdSet.has(photo.id)
+          ? { ...photo, isFavorite: true }
+          : photo,
+      ),
+    );
+
+    setSelectedPhoto((prev) =>
+      prev && favoriteIdSet.has(prev.id)
+        ? { ...prev, isFavorite: true }
+        : prev,
+    );
+
+    setSelectedPhotoIds(new Set());
+    setSelectionMode(false);
+    setFolderName("");
+
+    queryClient.invalidateQueries({ queryKey: ["photos"] }).catch(() => {});
+
+    if (Platform.OS === "web") {
+      window.alert("선택한 사진을 즐겨찾기에 추가했습니다.");
+    } else {
+      Alert.alert("즐겨찾기 완료", "선택한 사진을 즐겨찾기에 추가했습니다.");
+    }
+  } catch (err) {
+  console.error("[Favorite selected] failed:", err);
+
+  const message = err instanceof Error ? err.message : String(err);
+
+  if (Platform.OS === "web") {
+    window.alert(`즐겨찾기하지 못했습니다.\n${message}`);
+  } else {
+    Alert.alert("즐겨찾기 실패", message);
+  }
+}
+}, [localPhotos, selectedPhotoIds, queryClient]);
+const handleOpenFavoritesFolder = useCallback(() => {
+  const sourcePhotos = data?.photos ?? localPhotos;
+  const favoritePhotos = sourcePhotos.filter((photo) => photo.isFavorite);
+
+  setLocalPhotos(favoritePhotos);
+  setIsFiltered(true);
+  setSelectionMode(false);
+  setSelectedPhotoIds(new Set());
+}, [data, localPhotos]);
+const handleOpenFolder = useCallback(
+  async (folder: Folder) => {
+    try {
+      const result = await apiFetch<{ folder: Folder; photos: Photo[] }>(
+        `/folders/${folder.id}/photos`,
+      );
+
+      setLocalPhotos(result.photos);
+      setIsFiltered(true);
+      setSelectionMode(false);
+      setSelectedPhotoIds(new Set());
+    } catch (err) {
+      console.error("[Folder] load failed:", err);
+      Alert.alert("폴더 오류", "폴더 사진을 불러오지 못했습니다.");
+    }
+  },
+  [],
+);
+  /* ── compress image before upload ── */
+  const compressImage = useCallback(
+    async (
+      asset: ImagePicker.ImagePickerAsset,
+    ): Promise<{ uri: string; mimeType: string; fileName: string }> => {
+      if (Platform.OS === "web") {
+        return {
+          uri: asset.uri,
+          mimeType: asset.mimeType ?? "image/jpeg",
+          fileName: asset.fileName ?? `photo_${Date.now()}.jpg`,
+        };
+      }
+
+      const MAX_SIDE = 1920;
+      const { width = 0, height = 0 } = asset;
+      const needsResize = width > MAX_SIDE || height > MAX_SIDE;
+
+      const resize = needsResize
+        ? width >= height
+          ? [{ resize: { width: MAX_SIDE } }]
+          : [{ resize: { height: MAX_SIDE } }]
+        : [];
+
+      const manipResult = await ImageManipulator.manipulateAsync(
+        asset.uri,
+        resize as ImageManipulator.Action[],
+        { compress: 0.72, format: ImageManipulator.SaveFormat.JPEG },
+      );
+
+      return {
+        uri: manipResult.uri,
+        mimeType: "image/jpeg",
+        fileName: asset.fileName?.replace(/\.[^.]+$/, ".jpg") ?? `photo_${Date.now()}.jpg`,
+      };
+    },
+    [],
+  );
 
   /* ── upload ── */
   const handleUpload = useCallback(async () => {
@@ -302,6 +595,7 @@ export default function GalleryScreen() {
 
         const uploadUrl = `${API_BASE_URL}/api/photos/upload`;
         console.log("[Upload] POST →", uploadUrl);
+
         const uploadRes = await fetch(uploadUrl, {
           method: "POST",
           headers: { "x-api-key": API_KEY, "x-user-id": USER_ID },
@@ -309,11 +603,13 @@ export default function GalleryScreen() {
         });
 
         console.log("[Upload] Response status:", uploadRes.status);
+
         if (!uploadRes.ok) {
           const body = await uploadRes.text();
           console.error("[Upload] Failed:", body);
           throw new Error(body);
         }
+
         successCount++;
       } catch {
         failCount++;
@@ -327,10 +623,12 @@ export default function GalleryScreen() {
         failCount > 0
           ? `${successCount}장 업로드 완료, ${failCount}장 실패. AI 분석이 곧 시작됩니다.`
           : `${successCount}장 업로드 완료! AI 분석이 곧 시작됩니다.`;
+
       Alert.alert("업로드 완료", msg, [
         {
           text: "확인",
           onPress: () => {
+            setIsFiltered(false);
             queryClient.invalidateQueries({ queryKey: ["photos"] }).catch(() => {});
           },
         },
@@ -338,89 +636,291 @@ export default function GalleryScreen() {
     } else {
       Alert.alert("오류", "업로드에 실패했습니다. 다시 시도해 주세요.");
     }
-  }, [queryClient]);
+  }, [compressImage, queryClient]);
+const handleToggleFavorite = useCallback(
+  async (photo: Photo) => {
+    const nextFavorite = !photo.isFavorite;
 
+    setLocalPhotos((prev) =>
+      prev.map((item) =>
+        item.id === photo.id ? { ...item, isFavorite: nextFavorite } : item,
+      ),
+    );
 
-  /* search */
-  const handleSearch = useCallback(async () => {
-    if (!query.trim()) return;
-    Keyboard.dismiss();
-    setIsSearching(true);
-    setSearchError(null);
-    setSearchResponse(null);
+    setSelectedPhoto((prev) =>
+      prev?.id === photo.id ? { ...prev, isFavorite: nextFavorite } : prev,
+    );
+
     try {
-      const searchData = await apiFetch<SearchResponse>("/search", {
-        method: "POST",
-        body: JSON.stringify({
-          query: query.trim(),
-          userId: "ec92dd11-97fc-4993-8595-0bc1deb64472",
-        }),
-      });
-      setSearchResponse(searchData);
+      const result = await apiFetch<{ isFavorite: boolean }>(
+  `/photos/${photo.id}/favorite`,
+  {
+    method: "POST",
+  },
+);
+
+      setLocalPhotos((prev) =>
+        prev.map((item) =>
+          item.id === photo.id ? { ...item, isFavorite: result.isFavorite } : item,
+        ),
+      );
+
+      setSelectedPhoto((prev) =>
+        prev?.id === photo.id ? { ...prev, isFavorite: result.isFavorite } : prev,
+      );
+
+      queryClient.invalidateQueries({ queryKey: ["photos"] }).catch(() => {});
     } catch (err) {
-      setSearchError(err instanceof Error ? err.message : "검색 중 오류가 발생했습니다.");
-    } finally {
-      setIsSearching(false);
+      console.error("[Favorite] Failed:", err);
+
+      setLocalPhotos((prev) =>
+        prev.map((item) =>
+          item.id === photo.id ? { ...item, isFavorite: photo.isFavorite } : item,
+        ),
+      );
+
+      setSelectedPhoto((prev) =>
+        prev?.id === photo.id ? { ...prev, isFavorite: photo.isFavorite } : prev,
+      );
+
+      Alert.alert("즐겨찾기 실패", "즐겨찾기를 변경하지 못했습니다.");
     }
-  }, [query]);
+  },
+  [queryClient],
+);
+const handleDeletePhoto = useCallback(
+  async (photo: Photo) => {
+    const ok =
+      Platform.OS === "web"
+        ? window.confirm("이 사진을 삭제할까요?")
+        : true;
 
-  const handleClear = useCallback(() => {
-    setQuery("");
-    setSearchResponse(null);
-    setSearchError(null);
-  }, []);
+    if (!ok) return;
 
-  /* render tile */
+    if (Platform.OS !== "web") {
+      Alert.alert("사진 삭제", "이 사진을 삭제할까요?", [
+        {
+          text: "취소",
+          style: "cancel",
+        },
+        {
+          text: "삭제",
+          style: "destructive",
+          onPress: async () => {
+            try {
+              console.log("[Delete] request start", photo.id);
+
+              await apiFetch(`/photos/${photo.id}`, {
+                method: "DELETE",
+              });
+
+              console.log("[Delete] success", photo.id);
+
+              setSelectedPhoto(null);
+              setLocalPhotos((prev) => prev.filter((item) => item.id !== photo.id));
+              queryClient.invalidateQueries({ queryKey: ["photos"] }).catch(() => {});
+            } catch (err) {
+              console.error("[Delete] Failed:", err);
+              Alert.alert("삭제 실패", "사진을 삭제하지 못했습니다. 다시 시도해 주세요.");
+            }
+          },
+        },
+      ]);
+      return;
+    }
+
+    try {
+      console.log("[Delete] request start", photo.id);
+
+      await apiFetch(`/photos/${photo.id}`, {
+        method: "DELETE",
+      });
+
+      console.log("[Delete] success", photo.id);
+
+      setSelectedPhoto(null);
+      setLocalPhotos((prev) => prev.filter((item) => item.id !== photo.id));
+      queryClient.invalidateQueries({ queryKey: ["photos"] }).catch(() => {});
+    } catch (err) {
+      console.error("[Delete] Failed:", err);
+      window.alert("사진을 삭제하지 못했습니다. 다시 시도해 주세요.");
+    }
+  },
+  [queryClient],
+);
+  /* ── chat ── */
+  const handleSend = useCallback(async () => {
+    const text = input.trim();
+    if (!text || chatLoading) return;
+
+    Keyboard.dismiss();
+    setChatLoading(true);
+    setChatError(null);
+
+    const userMessage: ChatMessage = { role: "user", content: text };
+    const nextMessages = [...messages, userMessage];
+    setMessages(nextMessages);
+    setInput("");
+
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-api-key": API_KEY, "x-user-id": USER_ID },
+        body: JSON.stringify({ message: text, history: messages }),
+      });
+
+      const data: ChatResponse = await response.json();
+      console.log("[Chat] 서버 응답 원본:", data); // F12 콘솔에서 서버가 보낸 값을 꼭 확인하세요!
+
+      // 1. 챗봇 답변은 무조건 화면에 표시
+      const botReply = data.reply || "관련 사진을 찾지 못했어요.";
+      setMessages((prev) => [...prev, { role: "model", content: botReply }]);
+
+      // 2. 검색 결과 처리 (조건 완화)
+      if (data.results && Array.isArray(data.results) && data.results.length > 0) {
+        setLocalPhotos([...data.results]);
+        setIsFiltered(true);
+      } else if (text.includes("찾아") || text.includes("검색")) {
+        // 검색을 시도했는데 결과가 0장인 경우
+        Alert.alert("검색 결과 0장", `'${text}'에 대한 결과가 없습니다. 점수 기준을 확인하세요.`);
+      }
+    } catch (err) {
+      setChatError("서버 응답 오류");
+      setMessages((prev) => [...prev, { role: "model", content: "서버와 통신할 수 없습니다." }]);
+    } finally {
+      setChatLoading(false);
+    }
+  }, [input, chatLoading, messages]);
+
   const renderItem = useCallback(
-    ({ item }: { item: Photo }) => (
-      <PhotoTile photo={item} onPress={() => setSelectedPhoto(item)} />
-    ),
-    [],
-  );
+  ({ item }: { item: Photo }) => (
+    <PhotoTile
+      photo={item}
+      selected={selectedPhotoIds.has(item.id)}
+      onPress={() => {
+        if (selectionMode) {
+          togglePhotoSelection(item.id);
+        } else {
+          setSelectedPhoto(item);
+        }
+      }}
+    />
+  ),
+  [selectionMode, selectedPhotoIds, togglePhotoSelection],
+);
+
   const keyExtractor = useCallback((item: Photo) => item.id, []);
 
-  /* ─── header (pinned, custom) */
   const ListHeader = (
-    <View style={styles.listHeader}>
-      {isSearchMode ? (
-        <View style={styles.headerRow}>
-          <Text style={styles.searchResultLabel}>
-            {isSearching
-              ? "AI가 검색 중..."
-              : searchError
-                ? "검색 오류"
-                : `'${searchResponse?.query}' 결과 ${searchResults.length}장`}
-          </Text>
-          <TouchableOpacity onPress={handleClear} style={styles.clearBtn}>
-            <Text style={styles.clearBtnText}>전체 보기</Text>
-          </TouchableOpacity>
-        </View>
-      ) : (
-        <Text style={styles.photoCount}>{allPhotos.length}장</Text>
-      )}
-    </View>
-  );
+  <View style={styles.listHeader}>
+    <View style={styles.listHeaderRow}>
+      <Text style={styles.photoCount}>
+        {selectionMode
+          ? `${selectedPhotoIds.size}장 선택됨`
+          : isFiltered
+            ? `검색 결과 ${allPhotos.length}장`
+            : `${allPhotos.length}장`}
+      </Text>
 
-  /* ─── empty / loading states */
-  const ListEmpty = isSearching ? (
-    <View style={styles.stateBox}>
-      <ActivityIndicator size="large" color="#6366f1" />
-      <Text style={styles.stateText}>AI가 의도를 분석하고 사진을 검색하는 중...</Text>
+      <View style={styles.headerActions}>
+        {isFiltered ? (
+          <TouchableOpacity onPress={restoreAllPhotos} style={styles.resetBtn}>
+            <Text style={styles.resetBtnText}>전체 보기</Text>
+          </TouchableOpacity>
+        ) : null}
+
+        <TouchableOpacity
+          onPress={() => {
+            setSelectionMode((prev) => !prev);
+            setSelectedPhotoIds(new Set());
+            setFolderName("");
+          }}
+          style={styles.resetBtn}
+        >
+          <Text style={styles.resetBtnText}>{selectionMode ? "취소" : "선택"}</Text>
+        </TouchableOpacity>
+      </View>
     </View>
-  ) : searchError ? (
-    <View style={styles.stateBox}>
-      <Text style={styles.errorText}>{searchError}</Text>
-      <TouchableOpacity onPress={handleSearch} style={styles.retryBtn}>
-        <Text style={styles.retryBtnText}>다시 시도</Text>
+
+    <ScrollView
+  horizontal
+  showsHorizontalScrollIndicator={false}
+  contentContainerStyle={styles.folderRow}
+>
+  <TouchableOpacity
+    style={styles.favoriteFolderChip}
+    onPress={handleOpenFavoritesFolder}
+  >
+    <Feather name="heart" size={14} color="#EF4444" />
+    <Text style={styles.favoriteFolderChipText}>즐겨찾기</Text>
+  </TouchableOpacity>
+
+  {foldersData?.folders?.map((folder) => (
+    <TouchableOpacity
+      key={folder.id}
+      style={styles.folderChip}
+      onPress={() => handleOpenFolder(folder)}
+    >
+      <Feather name="folder" size={14} color="#6366f1" />
+      <Text style={styles.folderChipText}>{folder.name}</Text>
+    </TouchableOpacity>
+  ))}
+</ScrollView>
+
+    {selectionMode ? (
+  <View>
+    <View style={styles.folderCreateBox}>
+      <TextInput
+        style={styles.folderInput}
+        placeholder="새 폴더 이름"
+        placeholderTextColor="#9CA3AF"
+        value={folderName}
+        onChangeText={setFolderName}
+      />
+
+      <TouchableOpacity
+        onPress={handleCreateFolder}
+        style={[
+          styles.createFolderBtn,
+          { opacity: selectedPhotoIds.size === 0 || !folderName.trim() ? 0.45 : 1 },
+        ]}
+        disabled={selectedPhotoIds.size === 0 || !folderName.trim()}
+      >
+        <Text style={styles.createFolderBtnText}>폴더 만들기</Text>
       </TouchableOpacity>
     </View>
-  ) : isSearchMode ? (
-    <View style={styles.stateBox}>
-      <Text style={styles.emptyIcon}>🔍</Text>
-      <Text style={styles.emptyTitle}>결과가 없습니다</Text>
-      <Text style={styles.emptyDesc}>다른 검색어로 시도해 보세요.</Text>
+
+    <View style={styles.selectedActionRow}>
+      <TouchableOpacity
+        onPress={handleFavoriteSelectedPhotos}
+        style={[
+          styles.selectedFavoriteBtn,
+          { opacity: selectedPhotoIds.size === 0 ? 0.45 : 1 },
+        ]}
+        disabled={selectedPhotoIds.size === 0}
+      >
+        <Feather name="heart" size={14} color="#EF4444" />
+        <Text style={styles.selectedFavoriteBtnText}>즐겨찾기</Text>
+      </TouchableOpacity>
+
+      <TouchableOpacity
+        onPress={handleDeleteSelectedPhotos}
+        style={[
+          styles.selectedDeleteBtn,
+          { opacity: selectedPhotoIds.size === 0 ? 0.45 : 1 },
+        ]}
+        disabled={selectedPhotoIds.size === 0}
+      >
+        <Feather name="trash-2" size={14} color="#FFFFFF" />
+        <Text style={styles.selectedDeleteBtnText}>선택 삭제</Text>
+      </TouchableOpacity>
     </View>
-  ) : isLoading ? (
+  </View>
+) : null}
+  </View>
+);
+
+  const ListEmpty = isLoading ? (
     <View style={styles.stateBox}>
       <ActivityIndicator size="large" color="#6366f1" />
       <Text style={styles.stateText}>사진 불러오는 중...</Text>
@@ -435,49 +935,45 @@ export default function GalleryScreen() {
   ) : (
     <View style={styles.stateBox}>
       <Text style={styles.emptyIcon}>📷</Text>
-      <Text style={styles.emptyTitle}>사진이 없습니다</Text>
-      <Text style={styles.emptyDesc}>사진을 업로드하면 여기에 표시됩니다.</Text>
+      <Text style={styles.emptyTitle}>
+        {isFiltered ? "검색 결과가 없습니다" : "사진이 없습니다"}
+      </Text>
+      <Text style={styles.emptyDesc}>
+        {isFiltered
+          ? "다른 검색어로 다시 시도해 보세요."
+          : "사진을 업로드하면 여기에 표시됩니다."}
+      </Text>
     </View>
   );
-
-  const searchBarBottom = keyboardOffset > 0 ? keyboardOffset : 0;
-  const searchBarPadBottom = keyboardOffset > 0 ? 8 : insets.bottom + 8;
-  const bottomPad = SEARCH_BAR_H + (keyboardOffset > 0 ? keyboardOffset : insets.bottom);
 
   return (
     <View style={styles.root}>
       <StatusBar barStyle="dark-content" />
 
-      {/* ── nav header ── */}
       <View style={[styles.navHeader, { paddingTop: insets.top }]}>
         <Text style={styles.navTitle}>갤러리</Text>
       </View>
 
-      {/* ── photo grid ── */}
       <FlatList
         data={displayPhotos}
         renderItem={renderItem}
         keyExtractor={keyExtractor}
         numColumns={COLUMNS}
-        contentContainerStyle={[styles.grid, { paddingBottom: bottomPad + 16 }]}
+        contentContainerStyle={[
+          styles.grid,
+          { paddingBottom: (chatOpen ? 300 : 110) + insets.bottom },
+        ]}
         columnWrapperStyle={styles.row}
         refreshControl={
-          !isSearchMode ? (
-            <RefreshControl
-              refreshing={isRefetching}
-              onRefresh={refetch}
-              tintColor="#6366f1"
-            />
-          ) : undefined
+          <RefreshControl refreshing={isRefetching} onRefresh={refetch} tintColor="#6366f1" />
         }
         ListHeaderComponent={ListHeader}
         ListEmptyComponent={ListEmpty}
       />
 
-      {/* ── FAB upload button ── */}
       <TouchableOpacity
         onPress={handleUpload}
-        style={[styles.fab, { bottom: searchBarBottom + SEARCH_BAR_H + 12 }]}
+        style={[styles.uploadFab, { bottom: 24 + insets.bottom }]}
         disabled={isUploading}
         activeOpacity={0.85}
       >
@@ -488,44 +984,118 @@ export default function GalleryScreen() {
         )}
       </TouchableOpacity>
 
-      {/* ── bottom search bar — floats above keyboard ── */}
-      <View style={[styles.searchBar, { bottom: searchBarBottom, paddingBottom: searchBarPadBottom }]}>
-        <View style={styles.separator} />
-        <View style={styles.searchRow}>
-          <Text style={styles.sparkle}>✦</Text>
-          <TextInput
-            ref={inputRef}
-            style={styles.searchInput}
-            placeholder="Gemini에게 추억을 물어보세요"
-            placeholderTextColor="#A5B4FC"
-            value={query}
-            onChangeText={setQuery}
-            onSubmitEditing={handleSearch}
-            returnKeyType="search"
-            autoCorrect={false}
-          />
-          {query.length > 0 && (
-            <TouchableOpacity onPress={handleClear} style={styles.clearIconBtn}>
-              <Feather name="x" size={14} color="#9CA3AF" />
-            </TouchableOpacity>
-          )}
-          <TouchableOpacity
-            onPress={handleSearch}
-            style={[styles.searchBtn, { opacity: isSearching || !query.trim() ? 0.45 : 1 }]}
-            disabled={isSearching || !query.trim()}
+      {!chatOpen ? (
+        <TouchableOpacity
+          onPress={() => setChatOpen(true)}
+          style={[styles.chatFab, { bottom: 24 + insets.bottom }]}
+          activeOpacity={0.9}
+        >
+          <Text style={styles.chatFabText}>💬</Text>
+        </TouchableOpacity>
+      ) : (
+        <View style={[styles.chatWidget, { bottom: 24 + insets.bottom }]}>
+          <View style={styles.chatWidgetHeader}>
+            <Text style={styles.chatWidgetTitle}>사진 검색 챗봇</Text>
+
+            <View style={styles.chatWidgetHeaderActions}>
+              {isFiltered ? (
+                <TouchableOpacity onPress={restoreAllPhotos} style={styles.headerMiniBtn}>
+                  <Text style={styles.headerMiniBtnText}>전체</Text>
+                </TouchableOpacity>
+              ) : null}
+
+              <TouchableOpacity
+                onPress={() => setChatOpen(false)}
+                style={styles.chatCloseBtn}
+                activeOpacity={0.85}
+              >
+                <Text style={styles.chatCloseBtnText}>✕</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+
+          <ScrollView
+            ref={chatScrollRef}
+            style={styles.chatWidgetBody}
+            contentContainerStyle={styles.chatWidgetBodyContent}
           >
-            {isSearching ? (
-              <ActivityIndicator size="small" color="#fff" />
-            ) : (
-              <Feather name="search" size={16} color="#fff" />
-            )}
-          </TouchableOpacity>
+            {messages.map((msg, index) => (
+              <View
+                key={`${msg.role}-${index}`}
+                style={[
+                  styles.chatBubble,
+                  msg.role === "user" ? styles.chatUserBubble : styles.chatBotBubble,
+                ]}
+              >
+                <Text style={styles.chatRole}>{msg.role === "user" ? "나" : "챗봇"}</Text>
+                <Text style={styles.chatText}>{msg.content}</Text>
+              </View>
+            ))}
+
+            {chatLoading ? (
+              <View style={[styles.chatBubble, styles.chatBotBubble]}>
+                <ActivityIndicator size="small" color="#6366f1" />
+              </View>
+            ) : null}
+
+            {chatError ? <Text style={styles.chatError}>{chatError}</Text> : null}
+          </ScrollView>
+
+          <View style={styles.chatInputRow}>
+            <TextInput
+              style={styles.chatInput}
+              placeholder="예: 바다 사진 찾아줘"
+              placeholderTextColor="#9CA3AF"
+              value={input}
+              onChangeText={setInput}
+              returnKeyType="send"
+              autoCorrect={false}
+              multiline
+              blurOnSubmit={false}
+              onKeyPress={(e) => {
+                if (Platform.OS === "web") {
+                  const nativeEvent = e.nativeEvent as unknown as {
+                    key?: string;
+                    shiftKey?: boolean;
+                  };
+
+                  if (nativeEvent.key === "Enter" && !nativeEvent.shiftKey) {
+                    e.preventDefault?.();
+                    handleSend();
+                  }
+                }
+              }}
+            />
+
+            {input.length > 0 ? (
+              <TouchableOpacity onPress={() => setInput("")} style={styles.clearIconBtn}>
+                <Feather name="x" size={14} color="#9CA3AF" />
+              </TouchableOpacity>
+            ) : null}
+
+            <TouchableOpacity
+              onPress={handleSend}
+              style={[styles.sendBtn, { opacity: chatLoading || !input.trim() ? 0.45 : 1 }]}
+              disabled={chatLoading || !input.trim()}
+            >
+              {chatLoading ? (
+                <ActivityIndicator size="small" color="#fff" />
+              ) : (
+                <Feather name="send" size={16} color="#fff" />
+              )}
+            </TouchableOpacity>
+          </View>
         </View>
-      </View>
+      )}
 
       {selectedPhoto ? (
-        <PhotoDetail photo={selectedPhoto} onClose={() => setSelectedPhoto(null)} />
-      ) : null}
+  <PhotoDetail
+  photo={selectedPhoto}
+  onClose={() => setSelectedPhoto(null)}
+  onDelete={handleDeletePhoto}
+  onToggleFavorite={handleToggleFavorite}
+/>
+) : null}
     </View>
   );
 }
@@ -550,21 +1120,135 @@ const styles = StyleSheet.create({
     paddingBottom: 8,
     paddingTop: 4,
   },
-  headerRow: {
+  listHeaderRow: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
   },
-  searchResultLabel: { fontSize: 13, color: "#6366f1", fontWeight: "600" },
-  clearBtn: {
+  photoCount: { fontSize: 12, color: "#9CA3AF" },
+  resetBtn: {
     paddingHorizontal: 12,
-    paddingVertical: 4,
-    borderRadius: 100,
+    paddingVertical: 6,
+    borderRadius: 999,
     backgroundColor: "#EEF2FF",
   },
-  clearBtnText: { fontSize: 12, fontWeight: "600", color: "#6366f1" },
-  photoCount: { fontSize: 12, color: "#9CA3AF" },
+  headerActions: {
+  flexDirection: "row",
+  alignItems: "center",
+  gap: 8,
+},
+  resetBtnText: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: "#6366f1",
+  },
+folderCreateBox: {
+  marginTop: 10,
+  flexDirection: "row",
+  alignItems: "center",
+  gap: 8,
+},
+selectedActionRow: {
+  marginTop: 8,
+  flexDirection: "row",
+  alignItems: "center",
+  gap: 8,
+},
 
+selectedFavoriteBtn: {
+  flex: 1,
+  height: 40,
+  borderRadius: 12,
+  backgroundColor: "#FEE2E2",
+  alignItems: "center",
+  justifyContent: "center",
+  flexDirection: "row",
+  gap: 6,
+},
+
+selectedFavoriteBtnText: {
+  fontSize: 13,
+  fontWeight: "700",
+  color: "#EF4444",
+},
+
+selectedDeleteBtn: {
+  flex: 1,
+  height: 40,
+  borderRadius: 12,
+  backgroundColor: "#EF4444",
+  alignItems: "center",
+  justifyContent: "center",
+  flexDirection: "row",
+  gap: 6,
+},
+
+selectedDeleteBtnText: {
+  fontSize: 13,
+  fontWeight: "700",
+  color: "#FFFFFF",
+},
+folderInput: {
+  flex: 1,
+  height: 40,
+  paddingHorizontal: 12,
+  borderRadius: 12,
+  borderWidth: 1,
+  borderColor: "#D1D5DB",
+  backgroundColor: "#FFFFFF",
+  fontSize: 14,
+  color: "#111827",
+},
+
+createFolderBtn: {
+  height: 40,
+  paddingHorizontal: 14,
+  borderRadius: 12,
+  backgroundColor: "#6366f1",
+  alignItems: "center",
+  justifyContent: "center",
+},
+
+createFolderBtnText: {
+  fontSize: 13,
+  fontWeight: "700",
+  color: "#FFFFFF",
+},
+
+folderRow: {
+  paddingTop: 10,
+  gap: 8,
+},
+favoriteFolderChip: {
+  flexDirection: "row",
+  alignItems: "center",
+  gap: 6,
+  paddingHorizontal: 12,
+  paddingVertical: 8,
+  borderRadius: 999,
+  backgroundColor: "#FEE2E2",
+},
+
+favoriteFolderChipText: {
+  fontSize: 13,
+  fontWeight: "600",
+  color: "#EF4444",
+},
+folderChip: {
+  flexDirection: "row",
+  alignItems: "center",
+  gap: 6,
+  paddingHorizontal: 12,
+  paddingVertical: 8,
+  borderRadius: 999,
+  backgroundColor: "#EEF2FF",
+},
+
+folderChipText: {
+  fontSize: 13,
+  fontWeight: "600",
+  color: "#6366f1",
+},
   tile: {
     width: TILE,
     height: TILE,
@@ -573,6 +1257,29 @@ const styles = StyleSheet.create({
     position: "relative",
   },
   tileImage: { width: "100%", height: "100%", backgroundColor: "#F3F4F6" },
+  selectedBadge: {
+  position: "absolute",
+  top: 6,
+  left: 6,
+  width: 24,
+  height: 24,
+  borderRadius: 12,
+  backgroundColor: "#6366f1",
+  alignItems: "center",
+  justifyContent: "center",
+  zIndex: 2,
+},
+  favoriteBadge: {
+  position: "absolute",
+  top: 6,
+  right: 6,
+  width: 24,
+  height: 24,
+  borderRadius: 12,
+  backgroundColor: "rgba(255,255,255,0.9)",
+  alignItems: "center",
+  justifyContent: "center",
+},
   tileOverlay: {
     position: "absolute",
     bottom: 6,
@@ -604,10 +1311,9 @@ const styles = StyleSheet.create({
   emptyTitle: { fontSize: 17, fontWeight: "700", textAlign: "center", color: "#111827" },
   emptyDesc: { fontSize: 14, textAlign: "center", color: "#9CA3AF", lineHeight: 20 },
 
-  /* ── FAB ── */
-  fab: {
+  uploadFab: {
     position: "absolute",
-    right: 20,
+    left: 20,
     width: 52,
     height: 52,
     borderRadius: 26,
@@ -621,48 +1327,161 @@ const styles = StyleSheet.create({
     elevation: 8,
   },
 
-  /* ── search bar ── */
-  searchBar: {
+  chatFab: {
     position: "absolute",
-    left: 0,
-    right: 0,
+    right: 20,
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    backgroundColor: "#6366f1",
+    alignItems: "center",
+    justifyContent: "center",
+    shadowColor: "#6366f1",
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.35,
+    shadowRadius: 10,
+    elevation: 8,
+  },
+  chatFabText: {
+    fontSize: 24,
+  },
+
+  chatWidget: {
+    position: "absolute",
+    right: 20,
+    width: Math.min(360, W - 32),
+    height: Math.min(480, H * 0.65),
     backgroundColor: "#FFFFFF",
+    borderRadius: 22,
+    overflow: "hidden",
+    borderWidth: 1,
+    borderColor: "#E5E7EB",
+    shadowColor: "#000",
+    shadowOffset: { width: 0, height: 8 },
+    shadowOpacity: 0.16,
+    shadowRadius: 18,
+    elevation: 14,
   },
-  separator: {
-    height: StyleSheet.hairlineWidth,
-    backgroundColor: "#E5E7EB",
-    marginBottom: 10,
-  },
-  searchRow: {
+  chatWidgetHeader: {
+    height: 56,
+    backgroundColor: "#6366f1",
+    paddingHorizontal: 14,
     flexDirection: "row",
     alignItems: "center",
-    paddingHorizontal: H_PAD,
+    justifyContent: "space-between",
+  },
+  chatWidgetTitle: {
+    color: "#FFFFFF",
+    fontSize: 16,
+    fontWeight: "700",
+  },
+  chatWidgetHeaderActions: {
+    flexDirection: "row",
+    alignItems: "center",
     gap: 8,
   },
-  sparkle: {
-    fontSize: 18,
-    color: "#818CF8",
-    marginRight: 2,
+  headerMiniBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
+    backgroundColor: "rgba(255,255,255,0.2)",
   },
-  searchInput: {
+  headerMiniBtnText: {
+    color: "#FFFFFF",
+    fontSize: 12,
+    fontWeight: "700",
+  },
+  chatCloseBtn: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    backgroundColor: "rgba(255,255,255,0.18)",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  chatCloseBtnText: {
+    color: "#FFFFFF",
+    fontSize: 14,
+    fontWeight: "700",
+  },
+
+  chatWidgetBody: {
     flex: 1,
-    height: 44,
-    fontSize: 15,
-    color: "#1F2937",
+    backgroundColor: "#F8FAFC",
+  },
+  chatWidgetBodyContent: {
+    padding: 12,
+    gap: 8,
+  },
+
+  chatBubble: {
+    maxWidth: "86%",
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 12,
+  },
+  chatUserBubble: {
+    alignSelf: "flex-end",
+    backgroundColor: "#DBEAFE",
+  },
+  chatBotBubble: {
+    alignSelf: "flex-start",
+    backgroundColor: "#F3F4F6",
+  },
+  chatRole: {
+    fontSize: 11,
+    fontWeight: "700",
+    marginBottom: 2,
+    color: "#374151",
+  },
+  chatText: {
+    fontSize: 13,
+    color: "#111827",
+    lineHeight: 18,
+  },
+  chatError: {
+    marginTop: 4,
+    fontSize: 12,
+    color: "#EF4444",
+  },
+
+  chatInputRow: {
+    flexDirection: "row",
+    alignItems: "flex-end",
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderTopWidth: 1,
+    borderTopColor: "#E5E7EB",
+    backgroundColor: "#FFFFFF",
+  },
+  chatInput: {
+    flex: 1,
+    minHeight: 42,
+    maxHeight: 90,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: "#D1D5DB",
+    backgroundColor: "#FFFFFF",
+    fontSize: 14,
+    color: "#111827",
   },
   clearIconBtn: {
     padding: 4,
+    marginBottom: 8,
   },
-  searchBtn: {
+  sendBtn: {
     width: 40,
     height: 40,
     borderRadius: 20,
     backgroundColor: "#6366f1",
     alignItems: "center",
     justifyContent: "center",
+    marginBottom: 1,
   },
 
-  /* ── modal ── */
   modalContainer: { flex: 1, backgroundColor: "#FFFFFF" },
   modalHeader: {
     flexDirection: "row",
@@ -675,6 +1494,17 @@ const styles = StyleSheet.create({
   },
   closeBtn: { width: 48 },
   closeBtnText: { fontSize: 16, color: "#6366f1" },
+  modalActions: {
+  width: 72,
+  flexDirection: "row",
+  alignItems: "center",
+  justifyContent: "flex-end",
+  gap: 12,
+},
+iconBtn: {
+  alignItems: "center",
+  justifyContent: "center",
+},
   modalTitle: { fontSize: 15, fontWeight: "600", color: "#111827" },
   modalImage: { width: "100%", height: 360 },
   modalBody: { padding: 16, gap: 12 },
@@ -688,6 +1518,11 @@ const styles = StyleSheet.create({
   },
   metaValue: { fontSize: 14, lineHeight: 20, color: "#111827" },
   tagRow: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
-  tag: { paddingHorizontal: 10, paddingVertical: 4, borderRadius: 100, backgroundColor: "#EEF2FF" },
+  tag: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 100,
+    backgroundColor: "#EEF2FF",
+  },
   tagText: { fontSize: 12, fontWeight: "500", color: "#6366f1" },
 });
