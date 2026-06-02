@@ -2,6 +2,7 @@ import {
   S3Client,
   PutObjectCommand,
   DeleteObjectCommand,
+  DeleteObjectsCommand,
   GetObjectCommand,
 } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
@@ -56,6 +57,40 @@ export async function deleteFromR2(key: string): Promise<void> {
   const command = new DeleteObjectCommand({ Bucket: BUCKET, Key: key });
   await r2Client.send(command);
   logger.info({ key }, "Deleted file from R2");
+}
+
+export async function deleteManyFromR2(
+  keys: string[],
+  options?: { chunkSize?: number },
+): Promise<{ deleted: number; requested: number }> {
+  const requested = keys.length;
+  const uniqueKeys = Array.from(new Set(keys.filter(Boolean)));
+  if (uniqueKeys.length === 0) return { deleted: 0, requested };
+
+  const chunkSize = Math.max(1, options?.chunkSize ?? 900); // S3 DeleteObjects: max 1000
+  let deleted = 0;
+
+  for (let i = 0; i < uniqueKeys.length; i += chunkSize) {
+    const chunk = uniqueKeys.slice(i, i + chunkSize);
+    const command = new DeleteObjectsCommand({
+      Bucket: BUCKET,
+      Delete: {
+        Objects: chunk.map((Key) => ({ Key })),
+        Quiet: true,
+      },
+    });
+
+    const resp = await r2Client.send(command);
+    const errors = resp.Errors?.length ?? 0;
+    // Quiet 모드면 Deleted가 비어 있을 수 있으므로, 에러를 제외한 나머지를 성공으로 간주
+    deleted += Math.max(0, chunk.length - errors);
+    if (errors > 0) {
+      logger.warn({ errors, sample: resp.Errors?.slice(0, 3) }, "R2 delete had errors");
+    }
+    logger.info({ chunkSize: chunk.length, errors }, "Deleted chunk from R2");
+  }
+
+  return { deleted, requested };
 }
 
 export function getPublicUrl(key: string): string {

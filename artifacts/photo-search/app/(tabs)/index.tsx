@@ -24,6 +24,7 @@ import {
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiFetch, API_BASE_URL, USER_ID, API_KEY } from "@/constants/api";
+import ChatWidget from "@/components/ChatWidget";
 
 /* ─── types ─────────────────────────────────────────── */
 interface Photo {
@@ -88,6 +89,7 @@ function PhotoDetail({
   onDelete: (photo: Photo) => void;
   onToggleFavorite: (photo: Photo) => void;
 }) {
+  const insets = useSafeAreaInsets();
   const tags = photo.geminiAnalysis?.tags ?? photo.searchKeywords ?? [];
   const description = photo.geminiAnalysis?.description;
   const textInImage = photo.geminiAnalysis?.text_in_image;
@@ -117,7 +119,11 @@ function PhotoDetail({
 </View>
         </View>
 
-        <ScrollView>
+        <ScrollView
+          contentContainerStyle={{
+            paddingBottom: 120,
+          }}
+        >
           <Image
             source={{ uri: photo.storageUrl }}
             style={styles.modalImage}
@@ -160,6 +166,17 @@ function PhotoDetail({
             ) : null}
           </View>
         </ScrollView>
+
+        {/* Chat overlay inside detail modal */}
+        <ChatWidget
+          apiBaseUrl={API_BASE_URL}
+          apiKey={API_KEY}
+          userId={USER_ID}
+          photoId={photo.id}
+          variant="embedded"
+          bottomOffset={16 + insets.bottom}
+          rightOffset={16}
+        />
       </SafeAreaView>
     </Modal>
   );

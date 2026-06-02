@@ -666,3 +666,254 @@ export async function parseSearchIntent(query: string): Promise<SearchIntent> {
     searchVectorRequired: parsed.searchVectorRequired !== false,
   };
 }
+
+// ─── Photo Metadata Edit Intent (Structured Outputs) ──────────────────────────
+export type PhotoUpdateMode = "APPEND" | "OVERWRITE";
+export type PhotoUpdateTargetField = "locationName" | "searchKeywords" | "description";
+
+export type PhotoEditIntent =
+  | {
+      action: "UPDATE_METADATA";
+      targetField: PhotoUpdateTargetField;
+      updateValue: string | string[];
+      mode: PhotoUpdateMode;
+      confidence: number; // 0~1
+      reason: string;
+    }
+  | {
+      action: "DELETE_BY_FILTER";
+      filters: {
+        date: string | null; // YYYY-MM-DD
+        locationName: string | null;
+      };
+      confidence: number; // 0~1
+      reason: string;
+    }
+  | {
+      action: "NONE";
+      confidence: number; // 0~1
+      reason: string;
+    };
+
+const PHOTO_EDIT_INTENT_PROMPT = `너는 사진 앱의 "메타데이터 편집/삭제 명령" 파서다.
+사용자 발화를 읽고, 아래 JSON 형식으로만 응답해라. JSON 외 텍스트는 절대 포함하지 마라.
+
+목표:
+- 사용자가 사진 메타데이터를 "수정/추가" 하려는 의도가 있으면 action="UPDATE_METADATA"를 반환한다.
+- 사용자가 조건에 맞는 사진들을 "일괄 삭제" 하려는 의도가 있으면 action="DELETE_BY_FILTER"를 반환한다.
+- 아니면 action="NONE"을 반환한다.
+
+지원 필드:
+- locationName: 위치명(예: "성수동", "역삼동")
+- searchKeywords: 태그/키워드 배열(예: ["종강","여행"])
+- description: 사진 설명(2~3문장 정도)
+- filters: 삭제 필터 { date, locationName }
+
+중요 규칙(정제/산티타이징):
+- 감탄/부사/군더더기(예: "대박이지?", "좀", "완전", "~했어", "같아", "해줘", "바꿔줘")는 모두 제거하고
+  오직 "업데이트 값"에 해당하는 핵심 명사/구만 추출해라.
+- 따옴표, 괄호, 이모지 같은 장식은 제거해라.
+- updateValue는 최소한의 데이터만: 위치는 문자열 1개, 태그는 문자열(1개) 또는 문자열 배열.
+
+mode 규칙:
+- "추가", "더해", "넣어", "붙여"는 APPEND
+- "바꿔", "수정", "~로", "대신"은 OVERWRITE
+- 애매하면 OVERWRITE
+
+타겟 필드 판정:
+- 위치/장소/어디/동/역/구/시/군/지역 → locationName
+- 태그/키워드/해시태그/# → searchKeywords
+- 설명/캡션/소개/내용 → description
+
+삭제(DELETE_BY_FILTER) 규칙:
+- "삭제", "지워", "지워줘", "없애", "전부 삭제", "다 지워" 등의 표현은 삭제 의도다.
+- filters는 아래 형태로만 반환한다:
+  { "date": "YYYY-MM-DD 또는 null", "locationName": "문자열 또는 null" }
+- 날짜 정제 규칙(현재 기준일: ${new Date().toISOString().slice(0, 10)}):
+  - "2026년 4월 20일" → "2026-04-20"
+  - "6월 20일" → "2026-06-20" (연도 생략 시 현재 연도 적용)
+  - "20일" → "2026-06-20" (연/월 생략 시 현재 연/월 적용)
+  - 날짜를 확정할 수 없으면 null
+- 위치 정제 규칙:
+  - "성수동에서 찍은 사진" → locationName="성수동"
+  - 군더더기는 제거하고 지명만 남겨라
+- 안전: 삭제 필터가 둘 다 null이면 action="NONE"을 반환한다.
+
+출력 JSON 스키마(반드시 이 키만):
+{
+  "action": "UPDATE_METADATA" | "DELETE_BY_FILTER" | "NONE",
+  "targetField": "locationName" | "searchKeywords" | "description",
+  "updateValue": string | string[],
+  "mode": "APPEND" | "OVERWRITE",
+  "filters": { "date": string | null, "locationName": string | null },
+  "confidence": number,
+  "reason": string
+}
+
+예시:
+- 입력: "이 사진 위치 역삼동이 아니라 성수동으로 바꿔줘"
+  출력: {"action":"UPDATE_METADATA","targetField":"locationName","updateValue":"성수동","mode":"OVERWRITE","confidence":0.9,"reason":"location overwrite"}
+- 입력: "태그에 '종강' 추가해줘. 대박이지?"
+  출력: {"action":"UPDATE_METADATA","targetField":"searchKeywords","updateValue":"종강","mode":"APPEND","confidence":0.9,"reason":"tag append"}
+- 입력: "2026년 4월 20일 사진 전부 삭제해줘"
+  출력: {"action":"DELETE_BY_FILTER","targetField":"description","updateValue":"","mode":"OVERWRITE","filters":{"date":"2026-04-20","locationName":null},"confidence":0.9,"reason":"delete by date"}
+- 입력: "성수동에서 찍은 사진 다 지워줘"
+  출력: {"action":"DELETE_BY_FILTER","targetField":"description","updateValue":"","mode":"OVERWRITE","filters":{"date":null,"locationName":"성수동"},"confidence":0.9,"reason":"delete by location"}
+- 입력: "그냥 오늘 날씨 어때?"
+  출력: {"action":"NONE","targetField":"description","updateValue":"","mode":"OVERWRITE","filters":{"date":null,"locationName":null},"confidence":0.1,"reason":"not an edit command"}`;
+
+function parseJsonFromGeminiText(text: string): unknown {
+  const cleaned = (text ?? "")
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  return JSON.parse(cleaned);
+}
+
+function isNonEmptyString(v: unknown): v is string {
+  return typeof v === "string" && v.trim().length > 0;
+}
+
+function normalizeUpdateValue(v: unknown): string | string[] {
+  if (Array.isArray(v)) {
+    const arr = v
+      .filter((x): x is string => typeof x === "string")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return arr;
+  }
+  if (typeof v === "string") return v.trim();
+  return "";
+}
+
+export async function parsePhotoEditIntent(
+  userMessage: string,
+): Promise<PhotoEditIntent> {
+  const client = (geminiService as unknown as { client: GoogleGenAI }).client;
+  const model = "models/gemini-2.5-flash"; // 요구사항: 2.5 Flash
+
+  const response = await client.models.generateContent({
+    model,
+    contents: [
+      {
+        role: "user",
+        parts: [{ text: `${PHOTO_EDIT_INTENT_PROMPT}\n\n입력: "${userMessage}"` }],
+      },
+    ],
+    config: {
+      responseMimeType: "application/json",
+      temperature: 0.0,
+      maxOutputTokens: 1024,
+    },
+  });
+
+  const raw = (response.text ?? "").trim();
+  const parsed = parseJsonFromGeminiText(raw) as Record<string, unknown>;
+
+  const action = parsed["action"];
+  const confidenceRaw = parsed["confidence"];
+  const confidence =
+    typeof confidenceRaw === "number"
+      ? Math.max(0, Math.min(1, confidenceRaw))
+      : 0.0;
+  const reason = typeof parsed["reason"] === "string" ? parsed["reason"] : "";
+
+  if (action === "DELETE_BY_FILTER") {
+    const rawFilters = (parsed["filters"] ?? {}) as Record<string, unknown>;
+    const date = typeof rawFilters["date"] === "string" ? rawFilters["date"] : null;
+    const locationName =
+      typeof rawFilters["locationName"] === "string"
+        ? rawFilters["locationName"].trim()
+        : null;
+
+    const normalizedDate =
+      date && /^\d{4}-\d{2}-\d{2}$/.test(date.trim()) ? date.trim() : null;
+    const normalizedLocation =
+      locationName && locationName.length > 0 ? locationName : null;
+
+    if ((!normalizedDate && !normalizedLocation) || confidence < 0.5) {
+      return {
+        action: "NONE",
+        confidence: Math.min(confidence, 0.49),
+        reason: "delete_filter_empty_or_low_confidence",
+      };
+    }
+
+    return {
+      action: "DELETE_BY_FILTER",
+      filters: {
+        date: normalizedDate,
+        locationName: normalizedLocation,
+      },
+      confidence,
+      reason: reason || "delete_by_filter",
+    };
+  }
+
+  if (action === "NONE") {
+    return {
+      action: "NONE",
+      confidence,
+      reason: reason || "no_edit_intent",
+    };
+  }
+
+  const targetField = parsed["targetField"];
+  const mode = parsed["mode"];
+
+  const normalizedMode: PhotoUpdateMode =
+    mode === "APPEND" || mode === "OVERWRITE" ? mode : "OVERWRITE";
+
+  const normalizedTarget: PhotoUpdateTargetField =
+    targetField === "locationName" ||
+    targetField === "searchKeywords" ||
+    targetField === "description"
+      ? targetField
+      : "description";
+
+  const updateValue = normalizeUpdateValue(parsed["updateValue"]);
+
+  // 최소 검증: 업데이트 값이 비어있으면 NONE으로 강등
+  const valueEmpty =
+    (typeof updateValue === "string" && updateValue.trim() === "") ||
+    (Array.isArray(updateValue) && updateValue.length === 0);
+
+  if (valueEmpty || !isNonEmptyString(reason) || confidence < 0.4) {
+    return {
+      action: "NONE",
+      confidence: Math.min(confidence, 0.39),
+      reason: "low_confidence_or_empty_value",
+    };
+  }
+
+  return {
+    action: "UPDATE_METADATA",
+    targetField: normalizedTarget,
+    updateValue,
+    mode: normalizedMode,
+    confidence,
+    reason,
+  };
+}
+
+export function buildPhotoTextForEmbedding(input: {
+  description?: string | null;
+  searchKeywords?: string[] | null;
+  locationName?: string | null;
+}): string {
+  const keywords = (input.searchKeywords ?? []).filter(Boolean);
+  const desc = (input.description ?? "").trim();
+  const loc = (input.locationName ?? "").trim();
+
+  // CLIP 텍스트 임베딩은 영어 프롬프트가 유리하지만, 최소 요구사항은 "텍스트 기반 동기화"이므로
+  // 키워드를 우선 사용하고, 사용자가 입력한 한국어도 함께 포함한다.
+  const core = keywords.join(", ");
+  const parts = [
+    core ? `a photo of ${core}` : "a photo",
+    loc ? `location: ${loc}` : "",
+    desc ? `description: ${desc}` : "",
+  ].filter(Boolean);
+
+  return parts.join("\n");
+}

@@ -33,17 +33,27 @@ type SearchPhoto = {
 };
 
 type ChatResponse = {
-  mode?: "chat" | "search";
+  mode?: "chat" | "search" | "edit" | "delete_confirm" | "delete";
   reply?: string;
   results?: SearchPhoto[];
+  count?: number;
+  deletedCount?: number;
   error?: string;
 };
 
-type Props = {
+export interface ChatWidgetProps {
   apiBaseUrl: string;
   apiKey: string;
   userId: string;
   onSearchResults?: (results: SearchPhoto[]) => void;
+  photoId?: string;
+  /**
+   * floating: 화면 우하단 FAB → 패널 (기본)
+   * embedded: 부모 화면 위에 absolute overlay로 올림 (상세 보기에서 사용)
+   */
+  variant?: "floating" | "embedded";
+  bottomOffset?: number;
+  rightOffset?: number;
 };
 
 export default function ChatWidget({
@@ -51,10 +61,18 @@ export default function ChatWidget({
   apiKey,
   userId,
   onSearchResults,
-}: Props) {
+  photoId,
+  variant = "floating",
+  bottomOffset = 24,
+  rightOffset = 24,
+}: ChatWidgetProps) {
   const [open, setOpen] = useState(false);
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState<{
+    count: number;
+    prompt: string;
+  } | null>(null);
 
   const [messages, setMessages] = useState<ChatMessage[]>([
     {
@@ -67,8 +85,8 @@ export default function ChatWidget({
 
   const canSend = useMemo(() => input.trim().length > 0 && !loading, [input, loading]);
 
-  const sendMessage = async () => {
-    const trimmed = input.trim();
+  const sendMessage = async (overrideMessage?: string) => {
+    const trimmed = (overrideMessage ?? input).trim();
     if (!trimmed || loading) return;
 
     const nextUserMessage: ChatMessage = {
@@ -82,7 +100,7 @@ export default function ChatWidget({
     }));
 
     setMessages((prev) => [...prev, nextUserMessage]);
-    setInput("");
+    if (!overrideMessage) setInput("");
     setLoading(true);
 
     try {
@@ -96,6 +114,7 @@ export default function ChatWidget({
         body: JSON.stringify({
           message: trimmed,
           history: nextHistory,
+          ...(photoId ? { photoId } : {}),
         }),
       });
 
@@ -120,6 +139,19 @@ export default function ChatWidget({
 
       if (data.mode === "search" && Array.isArray(data.results)) {
         onSearchResults?.(data.results);
+      }
+
+      if (data.mode === "delete_confirm") {
+        const count = typeof data.count === "number" ? data.count : 0;
+        setPendingDelete({
+          count,
+          prompt:
+            typeof data.reply === "string" && data.reply.trim().length > 0
+              ? data.reply
+              : `${count}장의 사진을 삭제할까요?`,
+        });
+      } else if (data.mode === "delete") {
+        setPendingDelete(null);
       }
 
       setTimeout(() => {
@@ -149,19 +181,68 @@ export default function ChatWidget({
   return (
     <>
       {!open && (
-        <Pressable style={styles.fab} onPress={() => setOpen(true)}>
+        <Pressable
+          style={[
+            styles.fab,
+            variant === "embedded" && styles.fabEmbedded,
+            { bottom: bottomOffset, right: rightOffset },
+          ]}
+          onPress={() => setOpen(true)}
+        >
           <Text style={styles.fabText}>💬</Text>
         </Pressable>
       )}
 
       {open && (
-        <View style={styles.wrapper}>
+        <View
+          style={[
+            styles.wrapper,
+            variant === "embedded" && styles.wrapperEmbedded,
+            { bottom: bottomOffset, right: rightOffset },
+          ]}
+        >
           <View style={styles.header}>
-            <Text style={styles.headerTitle}>사진 검색 챗봇</Text>
+            <View style={styles.headerTitleRow}>
+              <Text style={styles.headerTitle}>사진 챗봇</Text>
+              {photoId ? (
+                <Text style={styles.headerSubtitle} numberOfLines={1}>
+                  선택된 사진 편집 가능
+                </Text>
+              ) : null}
+            </View>
             <Pressable onPress={() => setOpen(false)} style={styles.closeButton}>
               <Text style={styles.closeButtonText}>✕</Text>
             </Pressable>
           </View>
+
+          {pendingDelete ? (
+            <View style={styles.dangerBanner}>
+              <Text style={styles.dangerTitle}>삭제 확인 필요</Text>
+              <Text style={styles.dangerText} numberOfLines={3}>
+                {pendingDelete.prompt}
+              </Text>
+              <View style={styles.dangerActions}>
+                <Pressable
+                  style={[styles.dangerBtn, styles.dangerCancelBtn]}
+                  onPress={() => setPendingDelete(null)}
+                  disabled={loading}
+                >
+                  <Text style={styles.dangerCancelText}>취소</Text>
+                </Pressable>
+                <Pressable
+                  style={[styles.dangerBtn, styles.dangerConfirmBtn]}
+                  onPress={() => sendMessage("응 다 지워줘")}
+                  disabled={loading || pendingDelete.count <= 0}
+                >
+                  <Text style={styles.dangerConfirmText}>
+                    {pendingDelete.count > 0
+                      ? `삭제 (${pendingDelete.count}장)`
+                      : "삭제"}
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+          ) : null}
 
           <ScrollView
             ref={scrollRef}
@@ -212,7 +293,11 @@ export default function ChatWidget({
             <TextInput
               value={input}
               onChangeText={setInput}
-              placeholder="예: 바다 사진 찾아줘"
+              placeholder={
+                photoId
+                  ? "예: 태그에 '종강' 추가해줘"
+                  : "예: 바다 사진 찾아줘"
+              }
               style={styles.input}
               multiline
               maxLength={300}
@@ -222,7 +307,7 @@ export default function ChatWidget({
               }}
             />
             <Pressable
-              onPress={sendMessage}
+              onPress={() => sendMessage()}
               style={[styles.sendButton, !canSend && styles.sendButtonDisabled]}
               disabled={!canSend}
             >
@@ -237,7 +322,7 @@ export default function ChatWidget({
 
 const styles = StyleSheet.create({
   fab: {
-    position: "fixed" as any,
+    position: (Platform.OS === "web" ? "fixed" : "absolute") as any,
     right: 24,
     bottom: 24,
     width: 64,
@@ -253,12 +338,17 @@ const styles = StyleSheet.create({
     elevation: 8,
     zIndex: 9999,
   },
+  fabEmbedded: {
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+  },
   fabText: {
     fontSize: 28,
     color: "#fff",
   },
   wrapper: {
-    position: "fixed" as any,
+    position: (Platform.OS === "web" ? "fixed" : "absolute") as any,
     right: 24,
     bottom: 24,
     width: 360,
@@ -275,6 +365,10 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: "#e9e9ef",
   },
+  wrapperEmbedded: {
+    width: 360,
+    height: 380,
+  },
   header: {
     height: 58,
     backgroundColor: "#6C63FF",
@@ -283,10 +377,68 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "space-between",
   },
+  headerTitleRow: {
+    flex: 1,
+    paddingRight: 12,
+  },
   headerTitle: {
     color: "#fff",
     fontSize: 17,
     fontWeight: "700",
+  },
+  headerSubtitle: {
+    marginTop: 2,
+    color: "rgba(255,255,255,0.9)",
+    fontSize: 11,
+    fontWeight: "600",
+  },
+  dangerBanner: {
+    backgroundColor: "#FFF1F2",
+    borderBottomWidth: 1,
+    borderBottomColor: "#FFE4E6",
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    gap: 6,
+  },
+  dangerTitle: {
+    color: "#9F1239",
+    fontWeight: "800",
+    fontSize: 13,
+  },
+  dangerText: {
+    color: "#881337",
+    fontSize: 12,
+    lineHeight: 16,
+  },
+  dangerActions: {
+    flexDirection: "row",
+    gap: 8,
+    marginTop: 2,
+  },
+  dangerBtn: {
+    flex: 1,
+    height: 36,
+    borderRadius: 12,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  dangerCancelBtn: {
+    backgroundColor: "#FFFFFF",
+    borderWidth: 1,
+    borderColor: "#FECDD3",
+  },
+  dangerConfirmBtn: {
+    backgroundColor: "#E11D48",
+  },
+  dangerCancelText: {
+    color: "#9F1239",
+    fontWeight: "800",
+    fontSize: 13,
+  },
+  dangerConfirmText: {
+    color: "#FFFFFF",
+    fontWeight: "800",
+    fontSize: 13,
   },
   closeButton: {
     width: 30,
